@@ -19,7 +19,8 @@ $(DXVK_PATCHED): $(wildcard $(W32)/patches/dxvk/*.patch)
 	done
 	@mkdir -p $(DXVK_OUT)
 	@touch $@
-$(BUILD)/w32/d3d9_bridge.o: $(DXVK_PATCHED)
+# (every d3d9 file includes its Windows headers, which are there once the submodule is)
+$(patsubst %.cpp,$(BUILD)/w32/%.o,$(W32_RT_CPP)): $(DXVK_PATCHED)
 $(DXVK_LIB): $(DXVK_PATCHED)
 	@test -d $(DXVK_BUILD) || meson setup $(DXVK_BUILD) $(DXVK_SRC) --buildtype=release -Denable_d3d9=true -Denable_d3d8=false \
 	    -Denable_d3d10=false -Denable_d3d11=false -Denable_dxgi=false -Dnative_sdl3=disabled -Dnative_sdl2=disabled -Dnative_glfw=disabled

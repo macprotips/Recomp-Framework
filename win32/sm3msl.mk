@@ -12,20 +12,20 @@ SM3_DXBC_OUT  = $(BUILD)/dxbc-spirv
 SM3_SPVC_OUT  = $(BUILD)/spirv-cross
 SM3MSL        = $(BUILD)/sm3msl
 SHADER_OUT   ?= $(BUILD)/shaders
-SM3_SPVC_LIBS = $(SM3_SPVC_OUT)/libspirv-cross-msl.a $(SM3_SPVC_OUT)/libspirv-cross-glsl.a $(SM3_SPVC_OUT)/libspirv-cross-core.a
+SM3_SPVC_LIBS = $(SM3_SPVC_OUT)/libspirv-cross.a
+SM3_SPVC_PARTS = spirv_cross spirv_parser spirv_cross_parsed_ir spirv_cfg spirv_glsl spirv_msl   # up to the MSL backend
 
 $(SM3_DXBC_OUT)/libdxbc_spv.a:
 	@test -f $(SM3_DXBC_SRC)/meson.build || git -C $(W32)/.. submodule update --init --recursive third_party/dxbc-spirv
-	@test -d $(SM3_DXBC_OUT) || meson setup $(SM3_DXBC_OUT) $(SM3_DXBC_SRC) --buildtype=release
-	ninja -C $(SM3_DXBC_OUT) libdxbc_spv.a
-# one stamp for the three libraries: macOS's make (3.81) has no grouped targets, and in a parallel build each library
-# would otherwise run its own cmake into the same folder
-$(SM3_SPVC_LIBS): $(SM3_SPVC_OUT)/.built
-$(SM3_SPVC_OUT)/.built:
-	@test -f $(SM3_SPVC_SRC)/CMakeLists.txt || git -C $(W32)/.. submodule update --init third_party/spirv-cross
-	cmake -S $(SM3_SPVC_SRC) -B $(SM3_SPVC_OUT) -G Ninja -DCMAKE_BUILD_TYPE=Release -DSPIRV_CROSS_ENABLE_TESTS=OFF >/dev/null
-	ninja -C $(SM3_SPVC_OUT) spirv-cross-msl spirv-cross-glsl spirv-cross-core
-	@touch $@
+	@test -d $(SM3_DXBC_OUT) || MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) \
+	    meson setup $(SM3_DXBC_OUT) $(SM3_DXBC_SRC) --buildtype=release
+	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) ninja -C $(SM3_DXBC_OUT) libdxbc_spv.a
+$(SM3_SPVC_LIBS):
+	@test -f $(SM3_SPVC_SRC)/spirv_msl.cpp || git -C $(W32)/.. submodule update --init third_party/spirv-cross
+	@mkdir -p $(SM3_SPVC_OUT)
+	printf '%s\n' $(SM3_SPVC_PARTS) | xargs -P 6 -I{} clang++ -std=c++17 -O2 -DNDEBUG $(ARCH) -mmacosx-version-min=$(MACOS_MIN) \
+	    -c $(SM3_SPVC_SRC)/{}.cpp -o $(SM3_SPVC_OUT)/{}.o
+	ar rcs $@ $(patsubst %,$(SM3_SPVC_OUT)/%.o,$(SM3_SPVC_PARTS))
 $(SM3MSL): $(W32)/tools/sm3msl/sm3msl.cpp $(W32)/runtime/sm3msl.h $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS)
 	clang++ -std=c++17 -O2 -I$(SM3_DXBC_SRC) -I$(SM3_DXBC_SRC)/submodules/spirv_headers/include -I$(SM3_SPVC_SRC) \
 	    -I$(W32)/runtime $< $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS) -o $@
@@ -33,7 +33,7 @@ sm3msl: $(SM3MSL)
 # the converter as a library for the runtime (shaders first seen while the game runs are converted then, and cached)
 SM3MSL_RT = $(BUILD)/sm3msl_lib.o $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS)
 $(BUILD)/sm3msl_lib.o: $(W32)/tools/sm3msl/sm3msl.cpp $(W32)/runtime/sm3msl.h $(SM3_DXBC_OUT)/libdxbc_spv.a $(SM3_SPVC_LIBS)
-	clang++ -std=c++17 -O2 -DSM3MSL_LIB -I$(SM3_DXBC_SRC) -I$(SM3_DXBC_SRC)/submodules/spirv_headers/include -I$(SM3_SPVC_SRC) \
+	clang++ -std=c++17 -O2 $(ARCH) -mmacosx-version-min=$(MACOS_MIN) -DSM3MSL_LIB -I$(SM3_DXBC_SRC) -I$(SM3_DXBC_SRC)/submodules/spirv_headers/include -I$(SM3_SPVC_SRC) \
 	    -I$(W32)/runtime -c $< -o $@
 
 # shaders-src: convert only (.metal per shader + sm3_shaders.inc); shaders: and compile them into shaders.metallib

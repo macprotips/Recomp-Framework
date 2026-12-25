@@ -246,7 +246,9 @@ class Translator:
     def relocated_pointers(self, boundaries, starts):
         """Pointers the base relocations name inside executable sections (a rebased module): Microsoft's own DLLs
         (msvcp90) merge .rdata into .text, so their initializer tables (_initterm) and vtables sit there and
-        data_pointers skips them."""
+        data_pointers skips them. With --discover2 they are weak starts: a switch's own jump table sits in .text too (a
+        debug CRT's memcpy), and a strong start at one of its cases would cut the function in two; a call to one
+        still makes it strong."""
         pe = self.pe
         for site in pe.reloc_vas:
             if not pe.is_code(site):
@@ -257,6 +259,8 @@ class Translator:
                 continue
             if pe.text_lo <= value < pe.text_hi and value not in starts and boundaries.is_start(value):
                 starts.add(value)
+                if options.DISCOVER2:
+                    boundaries.weak.add(value)
 
     def exception_handlers(self, boundaries, starts):
         """--cxx-eh, MSVC C++ exception handling: each function with try blocks or destructors has a handler stub

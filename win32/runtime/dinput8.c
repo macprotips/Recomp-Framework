@@ -205,6 +205,8 @@ static uint32_t dev_Unacquire(CPU *c, ComObj *self, const ComMethod *m) {
 #define VK_LBUTTON 1
 #define VK_RBUTTON 2
 #define VK_MBUTTON 4
+#define VK_XBUTTON1 5
+#define VK_XBUTTON2 6
 // a mouse button for GetDeviceState: the user's, as the game's input filter changes it
 static uint8_t mouse_button_state(int vk, int button) {
     uint8_t state = rt_keys[vk] ? KEY_DOWN : 0;
@@ -239,12 +241,9 @@ static uint32_t dev_GetDeviceState(CPU *c, ComObj *self, const ComMethod *m) {
             wr32(state + DIMOFS_Y, (uint32_t)dy);
             wr32(state + DIMOFS_Z, (uint32_t)dz);
         }
-        if (size >= DIMOFS_BUTTON0 + 1)
-            wr8(state + DIMOFS_BUTTON0, mouse_button_state(VK_LBUTTON, 0));
-        if (size >= DIMOFS_BUTTON0 + 2)
-            wr8(state + DIMOFS_BUTTON0 + 1, mouse_button_state(VK_RBUTTON, 1));
-        if (size >= DIMOFS_BUTTON0 + 3)
-            wr8(state + DIMOFS_BUTTON0 + 2, mouse_button_state(VK_MBUTTON, 2));
+        static const uint8_t buttons[] = { VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2 };
+        for (uint32_t i = 0; i < sizeof buttons && size > DIMOFS_BUTTON0 + i; i++)
+            wr8(state + DIMOFS_BUTTON0 + i, mouse_button_state(buttons[i], (int)i));
     }
     return DI_OK;
 }

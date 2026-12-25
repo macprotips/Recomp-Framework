@@ -273,6 +273,8 @@ struct Texture : Obj<DefTexture9> {
     D3DFORMAT format;
     Fmt format_info;
     uint32_t w, h, levels, usage;
+    uint32_t d = 0;   // a volume texture's depth (0: 2D or cube)
+    std::vector<uint32_t> volume_levels;   // a volume's locked levels, in guest memory
     bool cube = false;
     bool managed = false;
     bool scaled = false;
@@ -293,6 +295,9 @@ struct Texture : Obj<DefTexture9> {
             }
         for (auto &l : locks)
             gfree(l.guest);
+        for (uint32_t level : volume_levels)
+            if (level)
+                gfree(level);
         if (tex)
             mtlr_tex_destroy(tex);
     }
@@ -428,6 +433,121 @@ struct CubeTexture : Obj<DefCubeTexture9> {
         return S_OK;
     }
 };
+// Volume textures (MTLR_TEX_3D) are Textures too. Locks keep the whole level in guest memory; unlocking uploads it.
+struct VolumeTexture : Obj<DefVolumeTexture9> {
+    Texture *texture;   // owned
+    uint32_t locked_front[16], locked_back[16];   // slices covered by each level's open lock
+    bool matches(REFIID r) override {
+        return r == __uuidof(IDirect3DVolumeTexture9) || r == __uuidof(IDirect3DBaseTexture9) ||
+               r == __uuidof(IDirect3DResource9);
+    }
+    ~VolumeTexture() override {
+        texture->Release();
+    }
+    D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override {
+        return D3DRTYPE_VOLUMETEXTURE;
+    }
+    DWORD STDMETHODCALLTYPE GetLevelCount() override {
+        return texture->levels;
+    }
+    DWORD STDMETHODCALLTYPE SetLOD(DWORD) override {
+        return 0;
+    }
+    DWORD STDMETHODCALLTYPE GetLOD() override {
+        return 0;
+    }
+    HRESULT STDMETHODCALLTYPE SetAutoGenFilterType(D3DTEXTUREFILTERTYPE) override {
+        return S_OK;
+    }
+    D3DTEXTUREFILTERTYPE STDMETHODCALLTYPE GetAutoGenFilterType() override {
+        return D3DTEXF_LINEAR;
+    }
+    void STDMETHODCALLTYPE GenerateMipSubLevels() override {
+    }
+    void STDMETHODCALLTYPE PreLoad() override {
+    }
+    DWORD STDMETHODCALLTYPE SetPriority(DWORD) override {
+        return 0;
+    }
+    DWORD STDMETHODCALLTYPE GetPriority() override {
+        return 0;
+    }
+    HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **out) override {
+        return texture->GetDevice(out);
+    }
+    uint32_t level_d(uint32_t l) const {
+        return std::max(1u, texture->d >> l);
+    }
+    HRESULT STDMETHODCALLTYPE GetLevelDesc(UINT l, D3DVOLUME_DESC *d) override {
+        if (l >= texture->levels || !d)
+            return D3DERR_INVALIDCALL;
+        memset(d, 0, sizeof *d);
+        d->Format = texture->format;
+        d->Type = D3DRTYPE_VOLUME;
+        d->Usage = texture->usage;
+        d->Pool = D3DPOOL_MANAGED;
+        d->Width = texture->level_w(l);
+        d->Height = texture->level_h(l);
+        d->Depth = level_d(l);
+        return S_OK;
+    }
+    // bytes per row (per block row for compressed formats) and per slice of level l
+    void level_layout(uint32_t l, uint32_t *pitch, uint32_t *slice) const {
+        uint32_t rows;
+        mtlr_tex_level_size(texture->tex, (int)l, pitch, &rows);
+        *slice = *pitch * rows;
+    }
+    HRESULT STDMETHODCALLTYPE LockBox(UINT l, D3DLOCKED_BOX *locked, const D3DBOX *box, DWORD) override {
+        if (l >= texture->levels || !locked)
+            return D3DERR_INVALIDCALL;
+        uint32_t pitch, slice;
+        level_layout(l, &pitch, &slice);
+        if (!texture->volume_levels[l])
+            texture->volume_levels[l] = gcalloc(1, slice * level_d(l));
+        uint32_t offset = 0;
+        uint32_t front = 0, back = level_d(l);
+        if (box) {
+            uint32_t block = texture->format_info.block ? texture->format_info.block : 1;   // texels per block side
+            offset = box->Front * slice + (box->Top / block) * pitch + (box->Left / block) * texture->format_info.bytes;
+            if (box->Front < box->Back && box->Back <= back) {
+                front = box->Front;
+                back = box->Back;
+            }
+        }
+        if (l < 16) {
+            locked_front[l] = front;
+            locked_back[l] = back;
+        }
+        locked->RowPitch = (INT)pitch;
+        locked->SlicePitch = (INT)slice;
+        locked->pBits = G2H(texture->volume_levels[l] + offset);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE UnlockBox(UINT l) override {
+        if (l >= texture->levels || !texture->volume_levels[l])
+            return D3DERR_INVALIDCALL;
+        uint32_t pitch, slice;
+        level_layout(l, &pitch, &slice);
+        uint32_t front = l < 16 ? locked_front[l] : 0, count = l < 16 ? locked_back[l] - front : 0;
+        mtlr_tex_upload(texture->tex, 0, (int)l, front, count, G2H(texture->volume_levels[l] + front * slice), pitch,
+                        slice);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE AddDirtyBox(const D3DBOX *) override {
+        return S_OK;
+    }
+};
+// the Texture behind a bound 2D, cube or volume texture
+static Texture *texture_of(IDirect3DBaseTexture9 *base) {
+    switch (base->GetType()) {
+    case D3DRTYPE_CUBETEXTURE:
+        return static_cast<CubeTexture *>(base)->texture;
+    case D3DRTYPE_VOLUMETEXTURE:
+        return static_cast<VolumeTexture *>(base)->texture;
+    default:
+        return static_cast<Texture *>(base);
+    }
+}
 
 // guest memory blocks whose GPU use must end before reuse (renamed buffers, retired storage)
 struct Retired {
@@ -621,8 +741,7 @@ namespace occ {
 constexpr uint32_t PENDING = 4096;
 struct Pending {
     uint64_t key, seq;
-    uint32_t slots[16];
-    int n;
+    uint32_t id;   // mtlr_vis_begin's
 };
 static Pending pending[PENDING];
 static uint32_t head, tail;   // issued, not yet collected (oldest at tail)
@@ -656,8 +775,8 @@ static void collect() {
         Pending &p = pending[tail % PENDING];
         if (!mtlr_fence_done(p.seq))
             break;
-        uint64_t c = mtlr_vis_read(p.slots, p.n);
-        if (c != UINT64_MAX) {
+        uint64_t c = mtlr_vis_read(p.id);
+        if (c != UINT64_MAX && c != MTLR_VIS_NONE) {
             if (known.size() > 200000)
                 known.clear();
             known[p.key] = clamp32(c);
@@ -705,8 +824,7 @@ static void count(bool gpu, bool earlier, uint32_t v) {
 struct Query : Obj<DefQuery9> {
     Device *device;
     D3DQUERYTYPE type;
-    uint32_t slots[16];
-    int slot_count = 0;
+    uint32_t vis_id = 0;   // mtlr_vis_begin's
     uint64_t seq = 0, key = 0;
     bool active = false, ended = false;
     bool matches(REFIID r) override {
@@ -738,11 +856,10 @@ struct Query : Obj<DefQuery9> {
                 mtlr_vis_end();
                 other->active = false;
             }
-            slot_count = 0;
             ended = false;
             active = true;
             current() = this;
-            mtlr_vis_begin(slots, 16, &slot_count);
+            vis_id = mtlr_vis_begin();
             occ::key = 0;
             occ::on = true;
         }
@@ -759,17 +876,16 @@ struct Query : Obj<DefQuery9> {
             ended = true;
             key = occ::key;
             occ::key = 0;
-            if (slot_count > 0 && key) {
+            if (key) {
                 if (occ::head - occ::tail >= occ::PENDING)
                     occ::tail++;   // full: the oldest is dropped
                 occ::Pending &p = occ::pending[occ::head++ % occ::PENDING];
                 p.key = key;
                 p.seq = seq;
-                p.n = slot_count;
-                memcpy(p.slots, slots, sizeof slots);
+                p.id = vis_id;
             }
             if (capture_queries)
-                rt_log("[cap] query %p: %d passes, box %016llx (%s)", (void *)this, slot_count, (unsigned long long)key,
+                rt_log("[cap] query %p: id %u, box %016llx (%s)", (void *)this, vis_id, (unsigned long long)key,
                        occ::known.count(key) ? "seen" : "new");
         }
         return S_OK;
@@ -808,9 +924,9 @@ struct Query : Obj<DefQuery9> {
         DWORD result = TRUE;
         if (type == D3DQUERYTYPE_OCCLUSION) {
             result = 100000u;   // visible
-            if (occ::enabled() && ended && slot_count > 0) {
-                bool done = wait_within_budget();
-                uint64_t count = done ? mtlr_vis_read(slots, slot_count) : UINT64_MAX;
+            uint64_t count = 0;
+            if (occ::enabled() && ended && vis_id &&
+                (count = wait_within_budget() ? mtlr_vis_read(vis_id) : UINT64_MAX) != MTLR_VIS_NONE) {
                 if (count != UINT64_MAX) {
                     result = occ::clamp32(count);
                     occ::count(true, false, result);
@@ -845,6 +961,7 @@ struct Device : Obj<DefDevice9> {
     D3DDEVICE_CREATION_PARAMETERS creation_params{};
     Surface *back_buffer = nullptr, *autodepth = nullptr;
     Surface *presented_buffer = nullptr;   // with a multisampled back buffer: mtl_render's (resolved into at Present)
+    IDirect3DSwapChain9 *swap_chain = nullptr;   // GetSwapChain(0), made on first use
     // state
     DWORD render_states[256] = {};
     DWORD sampler_states[20][14] = {};   // samplers 0-15: pixel, 16-19: vertex (D3DVERTEXTEXTURESAMPLER0..3)
@@ -1012,6 +1129,10 @@ struct Device : Obj<DefDevice9> {
         return r == __uuidof(IDirect3DDevice9);
     }
     ~Device() override;
+    HRESULT STDMETHODCALLTYPE GetSwapChain(UINT i, IDirect3DSwapChain9 **out) override;
+    UINT STDMETHODCALLTYPE GetNumberOfSwapChains() override {
+        return 1;
+    }
     void init_state();
     HRESULT setup_output(D3DPRESENT_PARAMETERS *p);
 
@@ -1229,8 +1350,7 @@ struct Device : Obj<DefDevice9> {
                 MtlTex texture = 0;
                 const Fmt *format = nullptr;
                 if (IDirect3DBaseTexture9 *base = textures[i]) {
-                    Texture *bound = base->GetType() == D3DRTYPE_CUBETEXTURE ? static_cast<CubeTexture *>(base)->texture
-                                                                             : static_cast<Texture *>(base);
+                    Texture *bound = texture_of(base);
                     texture = bound->tex;
                     format = &bound->format_info;
                     // render scale: the scene (a scaled target) sampled by a draw into the back buffer is the game
@@ -1632,9 +1752,7 @@ struct Device : Obj<DefDevice9> {
             size_t length = 0;
             for (int i = 0; i < 20 && length < 140; i++)
                 if (textures[i]) {
-                    Texture *texture = textures[i]->GetType() == D3DRTYPE_CUBETEXTURE
-                                           ? static_cast<CubeTexture *>(textures[i])->texture
-                                           : static_cast<Texture *>(textures[i]);
+                    Texture *texture = texture_of(textures[i]);
                     char name[8];
                     length += (size_t)snprintf(texture_list + length, sizeof texture_list - length, " %d:%u/%s%s", i,
                                                texture->tex, fmt_name(texture->format, name),
@@ -1810,7 +1928,7 @@ struct Device : Obj<DefDevice9> {
 
     // ---- resources ----
     HRESULT make_texture(UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT format, bool cube, Texture **out,
-                         D3DPOOL pool = D3DPOOL_DEFAULT) {
+                         D3DPOOL pool = D3DPOOL_DEFAULT, UINT depth = 0) {   // depth: a volume texture
         Fmt info = fmt_of(format);
         bool null_rt = (uint32_t)format == FCC_NULL;
         if (!info.mtl && !null_rt) {
@@ -1819,7 +1937,7 @@ struct Device : Obj<DefDevice9> {
             return D3DERR_INVALIDCALL;
         }
         uint32_t max_levels = 1;
-        while ((std::max(w, h) >> max_levels) > 0)
+        while ((std::max(std::max(w, h), depth) >> max_levels) > 0)
             max_levels++;
         if (!levels || levels > max_levels)
             levels = max_levels;
@@ -1834,11 +1952,12 @@ struct Device : Obj<DefDevice9> {
         texture->levels = levels;
         texture->usage = usage;
         texture->cube = cube;
+        texture->d = depth;
         texture->managed = pool == D3DPOOL_MANAGED || pool == D3DPOOL_SYSTEMMEM;
         if (!null_rt) {
             MtlTexDesc desc;
             memset(&desc, 0, sizeof desc);
-            desc.type = cube ? MTLR_TEX_CUBE : MTLR_TEX_2D;
+            desc.type = cube ? MTLR_TEX_CUBE : depth ? MTLR_TEX_3D : MTLR_TEX_2D;
             desc.levels = (uint8_t)levels;
             desc.samples = 1;
             desc.usage =
@@ -1847,8 +1966,8 @@ struct Device : Obj<DefDevice9> {
             desc.format = info.mtl;
             desc.width = w;
             desc.height = h;
-            desc.depth = 1;
-            if (!cube && levels == 1 && scaled_size(w, h, usage, &texture->gpu_w, &texture->gpu_h)) {
+            desc.depth = depth ? depth : 1;
+            if (!cube && !depth && levels == 1 && scaled_size(w, h, usage, &texture->gpu_w, &texture->gpu_h)) {
                 texture->scaled = true;
                 desc.width = texture->gpu_w;
                 desc.height = texture->gpu_h;
@@ -1860,6 +1979,7 @@ struct Device : Obj<DefDevice9> {
             }
         }
         texture->surfaces.assign(levels * (cube ? 6 : 1), nullptr);
+        texture->volume_levels.assign(depth ? levels : 0, 0);
         texture->written.assign(levels * (cube ? 6 : 1),
                                 (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) ? 1 : 0);
         if (trace_on()) {
@@ -1892,6 +2012,20 @@ struct Device : Obj<DefDevice9> {
         CubeTexture *c = new CubeTexture();
         c->texture = t;
         *out = c;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CreateVolumeTexture(UINT w, UINT h, UINT depth, UINT levels, DWORD usage,
+                                                  D3DFORMAT format, D3DPOOL pool, IDirect3DVolumeTexture9 **out,
+                                                  HANDLE *) override {
+        if (!out || !depth || (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)))
+            return D3DERR_INVALIDCALL;
+        Texture *t;
+        HRESULT hr = make_texture(w, h, levels, usage, format, false, &t, pool, depth);
+        if (FAILED(hr))
+            return hr;
+        VolumeTexture *v = new VolumeTexture();
+        v->texture = t;
+        *out = v;
         return S_OK;
     }
     // D3D9 multisample type -> sample count the GPU has (NONMASKABLE: quality level q = the q-th supported count)
@@ -3026,12 +3160,19 @@ struct Direct3D : Obj<Def9> {
             for (auto &m : list)
                 if ((int)m[0] <= sw && (int)m[1] <= sh)
                     v.push_back(D3DDISPLAYMODE{ m[0], m[1], hz, D3DFMT_X8R8G8B8 });
-            bool have = false;
-            for (auto &m : v)
-                if ((int)m.Width == sw && (int)m.Height == sh)
-                    have = true;
-            if (!have)
-                v.push_back(D3DDISPLAYMODE{ (UINT)sw, (UINT)sh, hz, D3DFMT_X8R8G8B8 });
+            // and the desktop's current mode, which Windows always lists
+            int dw, dh;
+            rt_cocoa_screen_size(&dw, &dh);
+            for (auto [w, h] : { std::pair<int, int>{ sw, sh }, std::pair<int, int>{ dw, dh } }) {
+                bool have = false;
+                for (auto &m : v)
+                    have |= (int)m.Width == w && (int)m.Height == h;
+                if (!have && w > 0 && h > 0)
+                    v.push_back(D3DDISPLAYMODE{ (UINT)w, (UINT)h, hz, D3DFMT_X8R8G8B8 });
+            }
+            std::sort(v.begin(), v.end(), [](const D3DDISPLAYMODE &a, const D3DDISPLAYMODE &b) {
+                return a.Width != b.Width ? a.Width < b.Width : a.Height < b.Height;
+            });
         }
         return v;
     }
@@ -3063,9 +3204,15 @@ struct Direct3D : Obj<Def9> {
             hr = D3DERR_NOTAVAILABLE;
         else if ((usage & D3DUSAGE_QUERY_VERTEXTEXTURE) && info.block > 1)
             hr = D3DERR_NOTAVAILABLE;
-        char name[8];
-        rt_log("[d3dm] CheckDeviceFormat %s usage 0x%info type %u -> %s", fmt_name(f, name), usage,
-               (unsigned)resource_type, hr == S_OK ? "yes" : "no");
+        static uint64_t logged[64];   // log each distinct question once
+        uint64_t key = (uint64_t)(uint32_t)f << 32 ^ (uint64_t)usage << 4 ^ (uint64_t)resource_type ^ 1;
+        uint64_t &slot = logged[(key * 0x9E3779B97F4A7C15ull) >> 58];
+        if (slot != key) {
+            slot = key;
+            char name[8];
+            rt_log("[d3dm] CheckDeviceFormat %s usage 0x%x type %u -> %s", fmt_name(f, name), (unsigned)usage,
+                   (unsigned)resource_type, hr == S_OK ? "yes" : "no");
+        }
         return hr;
     }
     // multisampling: the sample counts the GPU supports (Apple GPUs: 2 and 4); NONMASKABLE offers them as quality levels
@@ -3230,6 +3377,8 @@ HRESULT Device::GetDirect3D(IDirect3D9 **out) {
     return S_OK;
 }
 Device::~Device() {
+    if (swap_chain)
+        swap_chain->Release();
     for (auto &t : textures)
         if (t)
             t->Release();
@@ -3384,6 +3533,51 @@ HRESULT Device::Reset(D3DPRESENT_PARAMETERS *p) {
         return D3DERR_INVALIDCALL;
     mtlr_wait_idle();
     return setup_output(p);
+}
+
+// The implicit swap chain: a view of the device's own presentation (Present, back buffer, display mode)
+struct SwapChain : Obj<DefSwapChain9> {
+    Device *device;   // not referenced: the device owns this
+    explicit SwapChain(Device *d) : device(d) {
+    }
+    bool matches(REFIID r) override {
+        return r == __uuidof(IDirect3DSwapChain9);
+    }
+    HRESULT STDMETHODCALLTYPE Present(const RECT *src, const RECT *dst, HWND window, const RGNDATA *dirty,
+                                      DWORD) override {
+        return device->Present(src, dst, window, dirty);
+    }
+    HRESULT STDMETHODCALLTYPE GetBackBuffer(UINT i, D3DBACKBUFFER_TYPE type, IDirect3DSurface9 **out) override {
+        return device->GetBackBuffer(0, i, type, out);
+    }
+    HRESULT STDMETHODCALLTYPE GetRasterStatus(D3DRASTER_STATUS *r) override {
+        return device->GetRasterStatus(0, r);
+    }
+    HRESULT STDMETHODCALLTYPE GetDisplayMode(D3DDISPLAYMODE *m) override {
+        return device->GetDisplayMode(0, m);
+    }
+    HRESULT STDMETHODCALLTYPE GetDevice(IDirect3DDevice9 **out) override {
+        if (!out)
+            return D3DERR_INVALIDCALL;
+        device->AddRef();
+        *out = device;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPresentParameters(D3DPRESENT_PARAMETERS *p) override {
+        if (!p)
+            return D3DERR_INVALIDCALL;
+        *p = device->present_params;
+        return S_OK;
+    }
+};
+HRESULT Device::GetSwapChain(UINT i, IDirect3DSwapChain9 **out) {
+    if (i != 0 || !out)
+        return D3DERR_INVALIDCALL;
+    if (!swap_chain)
+        swap_chain = new SwapChain(this);
+    swap_chain->AddRef();
+    *out = swap_chain;
+    return S_OK;
 }
 
 template <class B, D3DRESOURCETYPE R> HRESULT Buffer<B, R>::GetDevice(IDirect3DDevice9 **out) {

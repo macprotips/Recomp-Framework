@@ -2,6 +2,8 @@
 // not-yet-implemented media and graphics entry points (they fail cleanly and log).
 #include <string.h>
 #include "rt32.h"
+#include "com32.h"
+#include "pathcanon.h"
 #include <time.h>
 #include <math.h>
 #include <sys/stat.h>
@@ -73,6 +75,14 @@ static const uint8_t CLSID_DirectSound8[16] = { 0x3F, 0xCC, 0x01, 0x39, 0xB5, 0x
 // CLSID_FilterGraph {e436ebb3-524f-11ce-9f53-0020af0ba770}: DirectShow (dshow.m), e.g. Fallout: New Vegas's music
 static const uint8_t CLSID_FilterGraph[16] = { 0xB3, 0xEB, 0x36, 0xE4, 0x4F, 0x52, 0xCE, 0x11,
                                                0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 };
+uint32_t rt_xaudio27_create(void);   // xaudio2_9.c
+uint32_t rt_dxdiag_create(void);   // dxdiag32.c
+uint32_t rt_mmdevice_create(void);   // mmdevice32.c
+// CLSID_XAudio2 2.7 {5a508685-a254-4fba-9b82-9a24b00306af} and its debug build {db05ea35-0329-4d4b-a53a-6dead03d3852}
+static const uint8_t CLSID_XAudio2_7[16] = { 0x85, 0x86, 0x50, 0x5A, 0x54, 0xA2, 0xBA, 0x4F,
+                                             0x9B, 0x82, 0x9A, 0x24, 0xB0, 0x03, 0x06, 0xAF };
+static const uint8_t CLSID_XAudio2_7_Debug[16] = { 0x35, 0xEA, 0x05, 0xDB, 0x29, 0x03, 0x4B, 0x4D,
+                                                   0xA5, 0x3A, 0x6D, 0xEA, 0xD0, 0x3D, 0x38, 0x52 };
 // a new DirectShow filter graph, handing back the interface asked for (riid) through the graph's own QueryInterface
 static uint32_t create_filter_graph(CPU *c, uint32_t riid, uint32_t out) {
     uint32_t graph = rt_dshow_create_graph();
@@ -96,6 +106,24 @@ SHIM(ole32_CoCreateInstance, 5) {   // no COM servers, except DirectSound and Di
         if (!memcmp(clsid, CLSID_FilterGraph, 16))
             return create_filter_graph(c, ARG(3), ARG(4));
     }
+    if ((rt_game.features2 & RT_F2_XAUDIO27) && clsid && ARG(4) &&
+        (!memcmp(clsid, CLSID_XAudio2_7, 16) || !memcmp(clsid, CLSID_XAudio2_7_Debug, 16))) {
+        wr32(ARG(4), rt_xaudio27_create());
+        return 0;
+    }
+    static const uint8_t CLSID_DxDiagProvider[16] = {0x71, 0x80, 0x5B, 0xA6, 0xFE, 0x3B, 0x13, 0x42,
+                                                     0x9A, 0x5B, 0x49, 0x1D, 0xA4, 0x46, 0x1C, 0xA7};
+    if ((rt_game.features2 & RT_F2_DXDIAG) && clsid && ARG(4) && !memcmp(clsid, CLSID_DxDiagProvider, 16)) {
+        wr32(ARG(4), rt_dxdiag_create());
+        return 0;
+    }
+    // {bcde0395-e52f-467c-8e3d-c4579291692e}
+    static const uint8_t CLSID_MMDeviceEnumerator[16] = {0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46,
+                                                         0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E};
+    if ((rt_game.features2 & RT_F2_MMDEVICE) && clsid && ARG(4) && !memcmp(clsid, CLSID_MMDeviceEnumerator, 16)) {
+        wr32(ARG(4), rt_mmdevice_create());
+        return 0;
+    }
     if (clsid)
         rt_log(
             "[ole32] CoCreateInstance {%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x} from 0x%x -> not registered",
@@ -104,6 +132,118 @@ SHIM(ole32_CoCreateInstance, 5) {   // no COM servers, except DirectSound and Di
     if (ARG(4))
         wr32(ARG(4), 0);
     return REGDB_E_CLASSNOTREG;
+}
+// ---- CreateStreamOnHGlobal: an IStream over a GlobalAlloc block (GlobalLock is the identity) ----
+#define STG_E_INVALIDFUNCTION 0x80030001u
+#define E_NOTIMPL 0x80004001u
+#ifndef E_INVALIDARG
+#define E_INVALIDARG 0x80070057u
+#endif
+#define E_OUTOFMEMORY 0x8007000Eu
+typedef struct {
+    ComObj base;
+    uint32_t memory, size, capacity;
+    uint32_t position;
+    int delete_on_release;
+} HStream;
+#define HS ((HStream *)self)
+static void hstream_destroy(ComObj *self) {
+    if (HS->delete_on_release)
+        gfree(HS->memory);
+    free(self);
+}
+static int hstream_reserve(HStream *stream, uint32_t size) {
+    if (size <= stream->capacity)
+        return 1;
+    uint32_t grown = grealloc(stream->memory, size);
+    if (!grown)
+        return 0;
+    stream->memory = grown;
+    stream->capacity = size;
+    return 1;
+}
+static uint32_t hs_Read(CPU *c, ComObj *self, const ComMethod *m) {   // (pv, cb, pcbRead)
+    uint32_t n = HS->position < HS->size ? HS->size - HS->position : 0;
+    if (n > M(2))
+        n = M(2);
+    memcpy(G2H(M(1)), G2H(HS->memory + HS->position), n);
+    HS->position += n;
+    if (M(3))
+        wr32(M(3), n);
+    return n == M(2) ? 0 : 1;   // S_FALSE at the end
+}
+static uint32_t hs_Write(CPU *c, ComObj *self, const ComMethod *m) {   // (pv, cb, pcbWritten)
+    uint64_t end = (uint64_t)HS->position + M(2);
+    if (end > 0xFFFFFFFFu || !hstream_reserve(HS, (uint32_t)end))
+        return E_OUTOFMEMORY;
+    memcpy(G2H(HS->memory + HS->position), G2H(M(1)), M(2));
+    HS->position = (uint32_t)end;
+    if (HS->position > HS->size)
+        HS->size = HS->position;
+    if (M(3))
+        wr32(M(3), M(2));
+    return 0;
+}
+static uint32_t hs_Seek(CPU *c, ComObj *self, const ComMethod *m) {   // (LARGE_INTEGER move, origin, *new)
+    int64_t move = (int64_t)((uint64_t)M(1) | (uint64_t)M(2) << 32);
+    int64_t base = M(3) == 0 ? 0 : M(3) == 1 ? HS->position : M(3) == 2 ? HS->size : -1;
+    if (base < 0 || base + move < 0 || base + move > 0xFFFFFFFFll)
+        return STG_E_INVALIDFUNCTION;
+    HS->position = (uint32_t)(base + move);
+    if (M(4))
+        wr64(M(4), HS->position);
+    return 0;
+}
+static uint32_t hs_SetSize(CPU *c, ComObj *self, const ComMethod *m) {   // (ULARGE_INTEGER size)
+    if (M(2) || !hstream_reserve(HS, M(1)))
+        return E_OUTOFMEMORY;
+    HS->size = M(1);
+    return 0;
+}
+// STATSTG { pwcsName +0, type +4, cbSize +8, mtime/ctime/atime, grfMode, grfLocksSupported, clsid, ... } (72 bytes)
+static uint32_t hs_Stat(CPU *c, ComObj *self, const ComMethod *m) {
+    if (!M(1))
+        return E_INVALIDARG;
+    memset(G2H(M(1)), 0, 72);
+    wr32(M(1) + 4, 2);   // STGTY_STREAM
+    wr64(M(1) + 8, HS->size);
+    return 0;
+}
+static uint32_t hs_ok(CPU *c, ComObj *self, const ComMethod *m) {
+    return 0;
+}
+static const ComMethod hstream_m[] = {
+    COM_IUNKNOWN,
+    { "Read", 4, hs_Read, 0, 0, 0 },
+    { "Write", 4, hs_Write, 0, 0, 0 },
+    { "Seek", 5, hs_Seek, 0, 0, 0 },
+    { "SetSize", 3, hs_SetSize, 0, 0, 0 },
+    { "CopyTo", 6, NULL, E_NOTIMPL, 0, 0 },
+    { "Commit", 2, hs_ok, 0, 0, 0 },
+    { "Revert", 1, hs_ok, 0, 0, 0 },
+    { "LockRegion", 6, NULL, STG_E_INVALIDFUNCTION, 0, 0 },
+    { "UnlockRegion", 6, NULL, STG_E_INVALIDFUNCTION, 0, 0 },
+    { "Stat", 3, hs_Stat, 0, 0, 0 },
+    { "Clone", 2, NULL, E_NOTIMPL, 0, 0 },
+};
+static ComClass hstream_cls = { "IStream (HGLOBAL)", sizeof hstream_m / sizeof *hstream_m, hstream_m, 0,
+                                hstream_destroy };
+// CreateStreamOnHGlobal(hGlobal, fDeleteOnRelease, IStream **ppstm)
+SHIM(ole32_CreateStreamOnHGlobal, 3) {
+    if (!ARG(2))
+        return E_INVALIDARG;
+    HStream *stream = calloc(1, sizeof *stream);
+    stream->memory = ARG(0) ? ARG(0) : gmalloc(0);
+    stream->size = stream->capacity = ARG(0) ? gmsize(ARG(0)) : 0;
+    stream->delete_on_release = ARG(1) != 0;
+    wr32(ARG(2), com_wrap(&stream->base, &hstream_cls));
+    return 0;
+}
+// PathCanonicalizeW(dst, src): dst holds MAX_PATH characters
+SHIM(shlwapi_PathCanonicalizeW, 2) {
+    if (!ARG(0) || !ARG(1))
+        return 0;
+    return (uint32_t)path_canonicalize_w(WSTR(1), (uint16_t *)PTR(0), 260);
 }
 SHIM(ole32_CoSetProxyBlanket, 8) {
     return 0;

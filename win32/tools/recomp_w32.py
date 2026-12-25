@@ -213,12 +213,44 @@ def option(name):
     return sys.argv[sys.argv.index(name) + 1]
 
 
+SIGNATURES = {}  # patch address -> the bytes expected there ("addr =hex code")
+
+
 def read_patches(path):
     for line in open(path):
         line = line.split("#")[0].strip()
         if line:
             address, code = line.split(None, 1)
+            if code.startswith("="):
+                signature, code = (code[1:].split(None, 1) + [""])[:2]
+                SIGNATURES[int(address, 16)] = bytes.fromhex(signature)
             PATCHES[int(address, 16)] = code
+
+
+def place_patches(pe):
+    """Move each patch whose signature isn't at its address to the one place it is, or drop it with a warning."""
+    code = [(va, pe.data[offset:offset + size]) for _, va, _, offset, size, _ in pe.code]
+    for address, signature in SIGNATURES.items():
+        if not pe.base <= address < pe.base + pe.size or address not in PATCHES:
+            continue
+        try:
+            if pe.read(address, len(signature)) == signature:
+                continue
+        except (KeyError, StopIteration):
+            pass
+        found = []
+        for va, data in code:
+            at = data.find(signature)
+            while at >= 0 and len(found) < 2:
+                found.append(va + at)
+                at = data.find(signature, at + 1)
+        patch = PATCHES.pop(address)
+        if len(found) == 1:
+            PATCHES[found[0]] = patch
+            print("patch 0x%x: this copy has it at 0x%x" % (address, found[0]))
+        else:
+            print("WARNING: patch 0x%x skipped: its code is %s in this copy of the game"
+                  % (address, "not" if not found else "more than once"))
 
 
 def read_probes(path):
@@ -273,6 +305,7 @@ def main():
     base = int(option("--base"), 16) if option("--base") else None
 
     TR = Translator(image, base, option("--code-patch"), module)
+    place_patches(TR.pe)
     TR.use_ir = "--ir" in sys.argv
     TR.funcs_list = TR.funcs
     TR.funcs = set(TR.funcs)   # membership tests in FuncGen

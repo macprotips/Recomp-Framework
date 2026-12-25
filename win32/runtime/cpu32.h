@@ -52,6 +52,21 @@ typedef union {
         (__typeof__(a))((vsel_m_ & (__typeof__(vsel_m_))vsel_a_) |                                                     \
                         (~vsel_m_ & (__typeof__(vsel_m_))(__typeof__(a))(b)));                                         \
     })
+// pshufb: bytes of d picked by s's low 4 bits, 0 where s's top bit is set (tbl gives 0 for an index past 15)
+#if defined(__aarch64__)
+#include <arm_neon.h>
+static inline __attribute__((always_inline)) XMM xmm_pshufb(XMM d, XMM s) {
+    d.vb = (v16b)vqtbl1q_u8((uint8x16_t)d.vb, vandq_u8((uint8x16_t)s.vb, vdupq_n_u8(0x8F)));
+    return d;
+}
+#else
+static inline __attribute__((always_inline)) XMM xmm_pshufb(XMM d, XMM s) {
+    XMM r;
+    for (int k = 0; k < 16; k++)
+        r.b[k] = (s.b[k] & 0x80) ? 0 : d.b[s.b[k] & 15];
+    return r;
+}
+#endif
 #define V4I_MIN ((v4i){ INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN })
 typedef union {
     uint64_t q[1];

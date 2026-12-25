@@ -65,15 +65,17 @@ typedef struct {
     char dirpath[1024];
     int overlapped;
     char name[128];
+    // From here on hnew keeps the fields when a slot is reused: a waker broadcasts on cv after releasing handles_mutex,
+    // so cv may still be in use when its handle is closed
     pthread_cond_t cv;
     int cv_init, waiters;   // single-object waiters sleep here
+    int multi_waiters;      // WaitForMultipleObjects calls that include this object
 } Handle;
 #define NHANDLES 8192
 static Handle handles[NHANDLES];
 static pthread_mutex_t handles_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t handles_changed = PTHREAD_COND_INITIALIZER;
-// threads in WaitForMultipleObjects: they sleep on handles_changed, broadcast whenever any waitable object changes
-static int multi_waiters;
+// threads in WaitForMultipleObjects sleep on handles_changed, broadcast when one of their objects changes
 #define HVAL(index) (0x100u + 4u * (uint32_t)(index))
 static Handle *hget(uint32_t handle) {
     if (handle < 0x100 || (handle & 3))
@@ -85,7 +87,7 @@ static uint32_t hnew(int type) {
     pthread_mutex_lock(&handles_mutex);
     for (int i = 1; i < NHANDLES; i++)
         if (handles[i].type == H_FREE) {
-            memset(&handles[i], 0, sizeof handles[i]);
+            memset(&handles[i], 0, offsetof(Handle, cv));
             handles[i].type = type;
             handles[i].fd = -1;
             pthread_mutex_unlock(&handles_mutex);
@@ -191,28 +193,44 @@ static uint32_t wait_many(int count, const uint32_t *handle_values, int all, uin
             cv = &objects[0]->cv;
             objects[0]->waiters++;
         } else
-            multi_waiters++;
+            for (int i = 0; i < count; i++)
+                objects[i]->multi_waiters++;
         int result = ms == 0xFFFFFFFFu ? pthread_cond_wait(cv, &handles_mutex)
                                        : pthread_cond_timedwait(cv, &handles_mutex, &wake_time);
         if (count == 1)
             objects[0]->waiters--;
         else
-            multi_waiters--;
+            for (int i = 0; i < count; i++)
+                objects[i]->multi_waiters--;
         if (result == ETIMEDOUT) {
             pthread_mutex_unlock(&handles_mutex);
             return WAIT_TIMEOUT;
         }
     }
 }
-// an object changed state: wake its own waiters, and the multi-object waiters if there are any (handles_mutex held)
+// An object changed state (handles_mutex held). Its waiters are woken by handles_unlock: woken under the lock, each
+// would block on it at once
+static __thread pthread_cond_t *wake_object_cv;
+static __thread int wake_multi;
 static void kick_obj(Handle *object) {
-    if (object && object->cv_init && object->waiters)
-        pthread_cond_broadcast(&object->cv);
-    if (multi_waiters || !object)
-        pthread_cond_broadcast(&handles_changed);
+    if (object->cv_init && object->waiters) {
+        if (wake_object_cv && wake_object_cv != &object->cv)
+            pthread_cond_broadcast(wake_object_cv);
+        wake_object_cv = &object->cv;
+    }
+    if (object->multi_waiters)
+        wake_multi = 1;
 }
-static void kick(void) {
-    kick_obj(NULL);
+static void handles_unlock(void) {
+    pthread_mutex_unlock(&handles_mutex);
+    if (wake_object_cv) {
+        pthread_cond_broadcast(wake_object_cv);
+        wake_object_cv = NULL;
+    }
+    if (wake_multi) {
+        pthread_cond_broadcast(&handles_changed);
+        wake_multi = 0;
+    }
 }
 
 // RT_TRACE_SYNC=<lo>-<hi> (hex guest addresses): log event / semaphore / wait calls made from code in that range
@@ -277,11 +295,11 @@ SHIM(kernel32_SetEvent, 1) {
     SYNC_LOG("[sync] t%u SetEvent 0x%x from 0x%x", rt_thread() ? rt_thread()->tid : 0, ARG(0), rd32(c->esp));
     pthread_mutex_lock(&handles_mutex);
     Handle *object = hget(ARG(0));
-    if (object) {
+    if (object && !object->signaled) {
         object->signaled = 1;
         kick_obj(object);
     }
-    pthread_mutex_unlock(&handles_mutex);
+    handles_unlock();
     return object != NULL;
 }
 SHIM(kernel32_ResetEvent, 1) {
@@ -317,7 +335,7 @@ SHIM(kernel32_ReleaseSemaphore, 3) {
             kick_obj(object);
         }
     }
-    pthread_mutex_unlock(&handles_mutex);
+    handles_unlock();
     return ok;
 }
 SHIM(kernel32_CreateMutexA, 3) {
@@ -350,7 +368,7 @@ SHIM(kernel32_ReleaseMutex, 1) {
         ok = 1;
         kick_obj(object);
     }
-    pthread_mutex_unlock(&handles_mutex);
+    handles_unlock();
     return ok;
 }
 SHIM(kernel32_CloseHandle, 1) {
@@ -468,9 +486,6 @@ typedef struct {
     int suspended;
     pthread_mutex_t mutex;
     pthread_cond_t resumed;
-    qos_class_t qos;   // RT_F_THREAD_QOS: SetThreadPriority's class (0: none yet)
-    int started;
-    pthread_override_t qos_override;
 } ThreadStart;
 static __thread uint32_t current_thread_handle;   // this guest thread's own handle (CreateThread's result)
 // the thread is done: its handle becomes signaled with the exit code (Windows does this however the thread ends)
@@ -482,9 +497,9 @@ static void thread_finished(uint32_t handle, uint32_t exit_code) {
     if (object && object->type == H_THREAD) {
         object->done = 1;
         object->exit_code = exit_code;
+        kick_obj(object);
     }
-    kick_obj(object);
-    pthread_mutex_unlock(&handles_mutex);
+    handles_unlock();
 }
 // ExitThread / _endthreadex: finish the handle, then end the host thread
 void rt_thread_exit_now(uint32_t exit_code) {
@@ -499,11 +514,11 @@ static void *thread_main(void *argument) {
     pthread_mutex_lock(&start_info->mutex);
     while (start_info->suspended)
         pthread_cond_wait(&start_info->resumed, &start_info->mutex);
-    start_info->started = 1;
-    qos_class_t qos = start_info->qos;
     pthread_mutex_unlock(&start_info->mutex);
-    if (qos)
-        pthread_set_qos_class_self_np(qos, 0);   // set while it was suspended (or before it got here)
+    // RT_F_THREAD_QOS: ahead of other apps' work, so a frame made of worker jobs doesn't wait for a core at each one.
+    // Lower classes, or mapping SetThreadPriority to them, still hitched on a busy Mac.
+    if (rt_game.features & RT_F_THREAD_QOS)
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     uint32_t exit_code = guest_call(start_info->thread->cpu, start_info->start, 1, &start_info->param);
     if (getenv("RT_TRACE_THREADS"))
         rt_log("[k32] thread 0x%x returned (%u)", start_info->handle, exit_code);
@@ -565,48 +580,7 @@ SHIM(kernel32_GetExitCodeThread, 2) {
     wr32(ARG(1), o->done ? o->exit_code : STILL_ACTIVE);
     return 1;
 }
-// RT_F_THREAD_QOS: a Windows thread priority as the macOS QoS class, which decides which cores a thread may run on.
-// IDLE and the lowers are UTILITY, not BACKGROUND, which also throttles disk reads (the game streams from its loaders).
-// The game's main thread (no handle of its own) keeps USER_INTERACTIVE. Another thread that is already running can only
-// be raised (a QoS override); a lower class reaches it only if it was set before the thread began
-static qos_class_t priority_qos(int32_t priority) {
-    if (priority >= 2)
-        return QOS_CLASS_USER_INTERACTIVE;
-    if (priority == 1)
-        return QOS_CLASS_USER_INITIATED;
-    if (priority == 0)
-        return QOS_CLASS_DEFAULT;
-    return QOS_CLASS_UTILITY;
-}
 SHIM(kernel32_SetThreadPriority, 2) {
-    if (!(rt_game.features & RT_F_THREAD_QOS))
-        return 1;
-    uint32_t handle = ARG(0);
-    qos_class_t qos = priority_qos((int32_t)ARG(1));
-    if (handle == 0xFFFFFFFEu || (handle && handle == current_thread_handle)) {
-        if (current_thread_handle)
-            pthread_set_qos_class_self_np(qos, 0);
-        return 1;
-    }
-    Handle *object = hget(handle);
-    ThreadStart *start_info =
-        object && object->type == H_THREAD && handle >= 0x100 ? thread_starts[(handle - 0x100) / 4] : NULL;
-    if (!start_info || object->done)
-        return 1;
-    pthread_mutex_lock(&start_info->mutex);
-    start_info->qos = qos;
-    if (start_info->started) {
-        if (start_info->qos_override) {
-            pthread_override_qos_class_end_np(start_info->qos_override);
-            start_info->qos_override = NULL;
-        }
-        if (qos > QOS_CLASS_DEFAULT)
-            start_info->qos_override = pthread_override_qos_class_start_np(start_info->thread->pt, qos, 0);
-    }
-    pthread_mutex_unlock(&start_info->mutex);
-    if (rt_verbose)
-        rt_log("[k32] SetThreadPriority 0x%x %d -> qos 0x%x%s", handle, (int32_t)ARG(1), qos,
-               start_info->started ? " (running)" : "");
     return 1;
 }
 SHIM(kernel32_SetThreadIdealProcessor, 2) {
@@ -710,6 +684,7 @@ static uint32_t file_error(void) {
 static int trace_files = -1;
 #define GENERIC_READ 0x80000000u
 #define GENERIC_WRITE 0x40000000u
+#define GENERIC_ALL 0x10000000u
 #define FILE_FLAG_OVERLAPPED 0x40000000u
 enum { CREATE_NEW = 1, CREATE_ALWAYS = 2, OPEN_EXISTING = 3, OPEN_ALWAYS = 4, TRUNCATE_EXISTING = 5 };
 SHIM(kernel32_CreateFileA, 7) {
@@ -720,7 +695,10 @@ SHIM(kernel32_CreateFileA, 7) {
     uint32_t access = ARG(1);
     uint32_t disposition = ARG(4);
     uint32_t flags = ARG(5);
-    int open_flags = (access & GENERIC_WRITE) ? ((access & GENERIC_READ) ? O_RDWR : O_WRONLY) : O_RDONLY;
+    // generic rights, or FILE_READ_DATA (1), FILE_WRITE_DATA (2), FILE_APPEND_DATA (4)
+    int writes = (access & (GENERIC_WRITE | GENERIC_ALL | 0x6u)) != 0;
+    int reads = (access & (GENERIC_READ | GENERIC_ALL | 0x1u)) != 0;
+    int open_flags = writes ? (reads ? O_RDWR : O_WRONLY) : O_RDONLY;
     switch (disposition) {
     case CREATE_NEW:
         open_flags |= O_CREAT | O_EXCL;
@@ -758,7 +736,8 @@ SHIM(kernel32_CreateFileA, 7) {
     file->fd = fd;
     file->overlapped = (flags & FILE_FLAG_OVERLAPPED) != 0;
     if (trace_files)
-        rt_log("[file] CreateFileA %s -> 0x%x%s", path, handle, file->overlapped ? " (overlapped)" : "");
+        rt_log("[file] CreateFileA %s (access 0x%x, disposition %u) -> 0x%x%s", path, access, disposition, handle,
+               file->overlapped ? " (overlapped)" : "");
     LAST_ERROR = 0;
     return handle;
 }
@@ -782,7 +761,7 @@ static void ov_done(uint32_t overlapped, uint32_t status, uint32_t bytes) {
             event_object->signaled = 1;
             kick_obj(event_object);
         }
-        pthread_mutex_unlock(&handles_mutex);
+        handles_unlock();
     }
 }
 SHIM(kernel32_ReadFile, 5) {
@@ -864,6 +843,8 @@ SHIM(kernel32_WriteFile, 5) {
     }
     ssize_t transferred =
         overlapped ? pwrite(fd, G2H(buf), length, ov_offset(overlapped)) : write(fd, G2H(buf), length);
+    if (trace_files > 0 && fd != 2)
+        rt_log("[file] WriteFile h=0x%x n=%u -> %zd (from 0x%x)", ARG(0), length, transferred, rd32(c->esp));
     if (transferred < 0) {
         LAST_ERROR = file_error();
         return 0;
@@ -931,6 +912,28 @@ SHIM(kernel32_GetFileAttributesA, 1) {
     if (trace_files)
         rt_log("[file] GetFileAttributes %s -> 0x%x", path, attrs_of(&st));
     return attrs_of(&st);
+}
+// GetFileAttributesExA(path, level, WIN32_FILE_ATTRIBUTE_DATA { attributes, 3 FILETIMEs, size high, size low } *)
+static void unix_to_filetime(time_t unix_time, uint32_t filetime);
+SHIM(kernel32_GetFileAttributesExA, 3) {
+    char path[1024];
+    struct stat st;
+    if (ARG(1) != 0 || !ARG(2)) {
+        LAST_ERROR = 87;   // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if (stat(rt_host_path(STR(0), path, sizeof path), &st)) {
+        LAST_ERROR = file_error();
+        return 0;
+    }
+    uint32_t data = ARG(2);
+    wr32(data, attrs_of(&st));
+    unix_to_filetime(st.st_birthtime, data + 4);
+    unix_to_filetime(st.st_atime, data + 12);
+    unix_to_filetime(st.st_mtime, data + 20);
+    wr32(data + 28, S_ISDIR(st.st_mode) ? 0 : (uint32_t)((uint64_t)st.st_size >> 32));
+    wr32(data + 32, S_ISDIR(st.st_mode) ? 0 : (uint32_t)st.st_size);
+    return 1;
 }
 int rt_may_modify(const char *host, const char *what);   // imports.c
 SHIM(kernel32_DeleteFileA, 1) {
@@ -1028,6 +1031,21 @@ SHIM(kernel32_GetDiskFreeSpaceA, 5) {
     if (ARG(4))
         wr32(ARG(4),
              (uint32_t)(total_bytes / cluster_bytes > 0xFFFFFFFFull ? 0xFFFFFFFFu : total_bytes / cluster_bytes));
+    return 1;
+}
+// GetDiskFreeSpaceExA(directory, *free to caller, *total, *free), for the data folder's volume
+SHIM(kernel32_GetDiskFreeSpaceExA, 4) {
+    struct statfs fs;
+    if (statfs(rt_data_dir[0] ? rt_data_dir : ".", &fs)) {
+        LAST_ERROR = 3;   // ERROR_PATH_NOT_FOUND
+        return 0;
+    }
+    if (ARG(1))
+        wr64(ARG(1), (uint64_t)fs.f_bavail * fs.f_bsize);
+    if (ARG(2))
+        wr64(ARG(2), (uint64_t)fs.f_blocks * fs.f_bsize);
+    if (ARG(3))
+        wr64(ARG(3), (uint64_t)fs.f_bfree * fs.f_bsize);
     return 1;
 }
 // WIN32_FIND_DATAA: attrs, 3 FILETIMEs, sizeHigh, sizeLow, 2 reserved, cFileName[260], cAlternateFileName[14]
@@ -1421,16 +1439,14 @@ SHIM(kernel32_GetModuleHandleW, 1) {
 }
 // (flags, name or an address in the module, out handle): the handle, as GetModuleHandle gives it
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 4
-SHIM(kernel32_GetModuleHandleExW, 3) {
+static uint32_t module_handle_ex(CPU *c, const char *name) {   // name: the UTF-8 name, unless FROM_ADDRESS
     const RtModule *rt_module_containing(uint32_t address);   // rt32.c
     uint32_t handle = gimage_base;
     if (ARG(0) & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) {
         const RtModule *module = rt_module_containing(ARG(1));
         if (module)
             handle = module->base;
-    } else if (ARG(1)) {
-        char name[260];
-        w_to_utf8(WSTR(1), name, sizeof name);
+    } else if (name) {
         handle = 0;
         if (!strcasecmp(name, rt_game.exe))
             handle = gimage_base;
@@ -1443,6 +1459,19 @@ SHIM(kernel32_GetModuleHandleExW, 3) {
         LAST_ERROR = 126;   // ERROR_MOD_NOT_FOUND
         return 0;
     }
+    return 1;
+}
+SHIM(kernel32_GetModuleHandleExW, 3) {
+    char name[260];
+    if (!(ARG(0) & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && ARG(1))
+        w_to_utf8(WSTR(1), name, sizeof name);
+    return module_handle_ex(c, (ARG(0) & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) || !ARG(1) ? NULL : name);
+}
+SHIM(kernel32_GetModuleHandleExA, 3) {
+    return module_handle_ex(c, (ARG(0) & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) ? NULL : STR(1));
+}
+// heap options are hints; nothing to change here
+SHIM(kernel32_HeapSetInformation, 4) {
     return 1;
 }
 SHIM(kernel32_K32GetModuleFileNameExA, 4) {
@@ -1461,15 +1490,16 @@ SHIM(kernel32_GetStartupInfoW, 1) {
     wr32(ARG(0), 68);
     return 0;
 }
-// processors: 8, or with RT_F_THREAD_QOS the host's (the game sizes its worker pools by it)
+// processors: the host's, at most 8 (games start a worker for each, and more made frames slower). RT_CPUS=<n> overrides
 static uint32_t cpu_count(void) {
-    if (!(rt_game.features & RT_F_THREAD_QOS))
-        return 8;
+    const char *forced = getenv("RT_CPUS");
+    if (forced && atoi(forced) > 0)
+        return atoi(forced) > 32 ? 32 : (uint32_t)atoi(forced);
     int count = 0;
     size_t length = sizeof count;
-    if (sysctlbyname("hw.activecpu", &count, &length, NULL, 0) || count < 1)
+    if (sysctlbyname("hw.activecpu", &count, &length, NULL, 0) || count < 1 || count > 8)
         return 8;
-    return count > 32 ? 32 : (uint32_t)count;
+    return (uint32_t)count;
 }
 static uint32_t cpu_mask(void) {
     uint32_t count = cpu_count();
@@ -2053,6 +2083,7 @@ static void fwd_w(CPU *c, void (*ansi_shim)(CPU *), int count, const int *string
 }
 void I_kernel32_CreateFileA(CPU *);
 void I_kernel32_GetFileAttributesA(CPU *);
+void I_kernel32_GetFileAttributesExA(CPU *);
 void I_kernel32_DeleteFileA(CPU *);
 void I_kernel32_CreateDirectoryA(CPU *);
 void I_kernel32_RemoveDirectoryA(CPU *);
@@ -2067,6 +2098,7 @@ void I_kernel32_SetCurrentDirectoryA(CPU *);
     }
 FORWARD_W_TO_A(CreateFile, 0)
 FORWARD_W_TO_A(GetFileAttributes, 0)
+FORWARD_W_TO_A(GetFileAttributesEx, 0)
 FORWARD_W_TO_A(DeleteFile, 0)
 FORWARD_W_TO_A(CreateDirectory, 0)
 FORWARD_W_TO_A(RemoveDirectory, 0)
@@ -2172,6 +2204,13 @@ WEAK_SHIM(kernel32_GetTempPathW, 2) {
 SHIM(kernel32_GetEnvironmentVariableW, 3) {
     LAST_ERROR = 203;
     return 0;   // ERROR_ENVVAR_NOT_FOUND
+}
+SHIM(kernel32_GetEnvironmentVariableA, 3) {   // always empty, like the W form
+    LAST_ERROR = 203;
+    return 0;
+}
+SHIM(kernel32_SetEnvironmentVariableW, 2) {
+    return 1;
 }
 SHIM(kernel32_ExpandEnvironmentStringsA, 3) {
     const char *text = STR(0);

@@ -51,7 +51,8 @@ class MmxOps:
         if mnemonic in ("cvtps2pi", "cvttps2pi") and len(ops) == 2 and self.is_mmx(ops[0]):
             self.floats_to_mmx(mnemonic, ops)
             return True
-        if not any(self.is_mmx(op) for op in ops):
+        # mm -> xmm conversion: an SSE instruction with an mm source, translated in sse_packed.py
+        if mnemonic == "cvtpi2ps" or not any(self.is_mmx(op) for op in ops):
             return False
         if mnemonic == "movntq":
             self.emit(self.write(ops[0], self.mmx_ref(ops[1]), 8))
@@ -76,9 +77,9 @@ class MmxOps:
         else:
             self.emit("{ uint64_t q_ = %s; float f_[2]; memcpy(f_, &q_, 8);" % self.mmx_source(ops[1]))
         if mnemonic == "cvttps2pi":
-            lane = "(uint32_t)(int32_t)f_[%d]"
+            lane = "(uint32_t)cvt_i32(f_[%d])"
         else:
-            lane = "(uint32_t)(int32_t)nearbyintf(f_[%d])"
+            lane = "(uint32_t)cvt_i32(sse_round(c, f_[%d]))"
         self.emit("  %s = (uint64_t)%s | ((uint64_t)%s << 32); }" % (self.mmx_ref(ops[0]), lane % 0, lane % 1))
 
     def mmx_move(self, mnemonic, ops):

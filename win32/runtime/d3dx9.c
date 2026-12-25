@@ -597,10 +597,9 @@ static uint32_t dds_load(CPU *c, uint32_t dev, uint32_t src, uint32_t n, int kin
     return 0;
 }
 
-static uint32_t D3DXGetImageInfoFromFileInMemory_impl(CPU *c) {   // (data, size, D3DXIMAGE_INFO *)
+static uint32_t dds_image_info(uint32_t data, uint32_t size, uint32_t info) {   // D3DXIMAGE_INFO of a DDS
     DDSInfo d;
-    uint32_t info = ARG(2);
-    if (!dds_parse(ARG(0), ARG(1), &d))
+    if (!dds_parse(data, size, &d))
         return D3DXERR_INVALIDDATA;
     if (info) {
         wr32(info, d.w);
@@ -612,6 +611,9 @@ static uint32_t D3DXGetImageInfoFromFileInMemory_impl(CPU *c) {   // (data, size
         wr32(info + 24, 4);                               // D3DXIFF_DDS
     }
     return 0;
+}
+static uint32_t D3DXGetImageInfoFromFileInMemory_impl(CPU *c) {   // (data, size, D3DXIMAGE_INFO *)
+    return dds_image_info(ARG(0), ARG(1), ARG(2));
 }
 
 static uint32_t D3DXCreateTextureFromFileInMemory_impl(CPU *c) {
@@ -646,3 +648,59 @@ D3DX(D3DXCreateCubeTextureFromFileInMemory, 4)
 D3DX(D3DXCreateVolumeTextureFromFileInMemory, 4)
 D3DX(D3DXLoadSurfaceFromSurface, 8)
 D3DX(D3DXSaveTextureToFileA, 4)
+
+// ---- d3dx9_43 (DirectX SDK June 2010) ----
+#define D3DX43(name, n)                                                                                                \
+    SHIM(d3dx9_43_##name, n) {                                                                                         \
+        return name##_impl(c);                                                                                         \
+    }
+D3DX43(D3DXMatrixTranspose, 2)
+D3DX43(D3DXPlaneTransform, 3)
+D3DX43(D3DXPlaneNormalize, 2)
+D3DX43(D3DXGetImageInfoFromFileInMemory, 3)
+D3DX43(D3DXLoadSurfaceFromSurface, 8)
+// The ...Ex forms use the file's own size, mip count and format.
+// ponytail: other requested values are ignored; convert in dds_load if a game needs it
+static uint32_t texture_ex(CPU *c, int kind, int info_arg, int out_arg) {
+    uint32_t hr = dds_load(c, ARG(0), ARG(1), ARG(2), kind, ARG(out_arg));
+    if (!hr && ARG(info_arg))
+        dds_image_info(ARG(1), ARG(2), ARG(info_arg));
+    return hr;
+}
+// (device, data, size, width, height, mips, usage, format, pool, filter, mip filter, color key, src info, palette, out)
+SHIM(d3dx9_43_D3DXCreateTextureFromFileInMemoryEx, 15) {
+    return texture_ex(c, KIND_TEXTURE, 12, 14);
+}
+// (device, data, size, edge, mips, usage, format, pool, filter, mip filter, color key, src info, palette, out)
+SHIM(d3dx9_43_D3DXCreateCubeTextureFromFileInMemoryEx, 14) {
+    return texture_ex(c, KIND_CUBE_TEXTURE, 11, 13);
+}
+// (device, data, size, width, height, depth, mips, usage, format, pool, filter, mip filter, color key, src info,
+// palette, out)
+SHIM(d3dx9_43_D3DXCreateVolumeTextureFromFileInMemoryEx, 16) {
+    return texture_ex(c, KIND_VOLUME_TEXTURE, 13, 15);
+}
+// D3DXFilterTexture(texture, palette, source level, filter): the DDS files carry their own mip chains.
+// ponytail: mips of render targets aren't regenerated
+SHIM(d3dx9_43_D3DXFilterTexture, 4) {
+    return 0;
+}
+// (dest surface, dest palette, dest rect, src memory, src format, src pitch, src palette, src rect, filter, key)
+SHIM(d3dx9_43_D3DXLoadSurfaceFromMemory, 10) {
+    return not_yet(c, "D3DXLoadSurfaceFromMemory", -1, -1);
+}
+// (shader function, D3DXSEMANTIC *semantics, UINT *count): no semantics listed
+SHIM(d3dx9_43_D3DXGetShaderInputSemantics, 3) {
+    return not_yet(c, "D3DXGetShaderInputSemantics", 2, -1);
+}
+// (order, cube map, red out, green out, blue out): spherical harmonics of an environment map (lighting probes)
+SHIM(d3dx9_43_D3DXSHProjectCubeMap, 5) {
+    return not_yet(c, "D3DXSHProjectCubeMap", -1, -1);
+}
+// screenshots and tools: (ID3DXBuffer **out, format, texture, palette) / (path, format, texture, palette)
+SHIM(d3dx9_43_D3DXSaveTextureToFileInMemory, 4) {
+    return not_yet(c, "D3DXSaveTextureToFileInMemory", 0, -1);
+}
+SHIM(d3dx9_43_D3DXSaveTextureToFileW, 4) {
+    return not_yet(c, "D3DXSaveTextureToFileW", -1, -1);
+}

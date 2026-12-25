@@ -4,6 +4,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #import <MetalFX/MetalFX.h>
 #include <pthread.h>
+#include <os/lock.h>
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
@@ -53,8 +54,13 @@ static void wrap_guest(void *base, uint64_t size) {
     rt_log("[mtl] %s, guest window wrapped (%llu MiB max buffer)", device.name.UTF8String,
            (unsigned long long)(device.maxBufferLength >> 20));
 }
+static int feat2(uint32_t flag);
+static int cs_on;   // RT_METAL_THREAD: draws and state are recorded and encoded on a thread of their own (see "encoding
+                    // thread" at the end)
 void mtlr_init(void) {
     rt_guest_window_hook = wrap_guest;
+    const char *setting = getenv("RT_METAL_THREAD");   // 0/1 overrides the game's RT_F2_METAL_THREAD
+    cs_on = setting ? atoi(setting) > 0 : feat2(RT_F2_METAL_THREAD);
 }
 // only the device, for tools that load shaders without running a game (an installer compiling them once)
 int mtlr_init_shaders_only(void) {
@@ -604,7 +610,7 @@ MtlTex mtlr_tex_create(const MtlTexDesc *desc) {
     }
 }
 static void drop_pending_clears(MtlTex handle);
-void mtlr_tex_destroy(MtlTex handle) {
+static void x_tex_destroy(MtlTex handle) {
     {
         Texture *texture = texture_of(handle);
         if (texture && texture->tex) {
@@ -710,9 +716,8 @@ static NSMutableArray *upload_textures, *upload_buffers;   // keep the textures 
 static PendingUpload *uploads;
 static int upload_count, upload_capacity;
 static pthread_mutex_t uploads_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void queue_upload(Texture *texture, int face, int level, MTLRegion region, const void *data, uint32_t pitch,
-                         uint32_t slice, NSUInteger bytes) {
-    id<MTLBuffer> staging = [device newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
+static void append_upload(Texture *texture, int face, int level, MTLRegion region, id<MTLBuffer> staging,
+                          uint32_t pitch, uint32_t slice) {
     pthread_mutex_lock(&uploads_mutex);
     if (!upload_textures) {
         upload_textures = [NSMutableArray new];
@@ -727,6 +732,18 @@ static void queue_upload(Texture *texture, int face, int level, MTLRegion region
     uploads[upload_count++] =
         (PendingUpload){ texture->tex, (__bridge void *)staging, face, level, region, pitch, slice };
     pthread_mutex_unlock(&uploads_mutex);
+}
+static int cs_recording(void);
+static void cs_record_upload(MtlTex handle, int face, int level, MTLRegion region, id<MTLBuffer> staging,
+                             uint32_t pitch, uint32_t slice);
+// the data is copied now; with the encoding thread, the upload takes its place among the recorded draws
+static void queue_upload(Texture *texture, int face, int level, MTLRegion region, const void *data, uint32_t pitch,
+                         uint32_t slice, NSUInteger bytes) {
+    id<MTLBuffer> staging = [device newBufferWithBytes:data length:bytes options:MTLResourceStorageModeShared];
+    if (cs_recording())
+        cs_record_upload((MtlTex)(texture - textures), face, level, region, staging, pitch, slice);
+    else
+        append_upload(texture, face, level, region, staging, pitch, slice);
 }
 static int pending_clears_exist(void);
 static void apply_pending_clears_before_uploads(void);
@@ -764,7 +781,8 @@ static void flush_uploads(id<MTLCommandBuffer> commands) {
     }
     pthread_mutex_unlock(&uploads_mutex);
 }
-void mtlr_tex_upload(MtlTex handle, int face, int level, const void *data, uint32_t pitch, uint32_t slice) {
+void mtlr_tex_upload(MtlTex handle, int face, int level, uint32_t first, uint32_t count, const void *data,
+                     uint32_t pitch, uint32_t slice) {
     @autoreleasepool {
         Texture *texture = texture_of(handle);
         if (!texture || !texture->tex)
@@ -781,9 +799,13 @@ void mtlr_tex_upload(MtlTex handle, int face, int level, const void *data, uint3
         uint32_t rows;
         mtlr_tex_level_size(handle, level, NULL, &rows);
         uint32_t image_bytes = texture->desc.type == MTLR_TEX_3D ? slice : pitch * rows;
+        if (first >= depth)
+            return;
+        if (!count || count > depth - first)
+            count = depth - first;
         queue_upload(texture, texture->desc.type == MTLR_TEX_3D ? 0 : face, level,
-                     MTLRegionMake3D(0, 0, 0, width, height, depth), data, pitch, image_bytes,
-                     (NSUInteger)image_bytes * depth);
+                     MTLRegionMake3D(0, 0, first, width, height, count), data, pitch, image_bytes,
+                     (NSUInteger)image_bytes * count);
     }
 }
 // a sub-rectangle of a level (x, y, width, height in texels; block aligned for compressed formats); data at its
@@ -842,7 +864,7 @@ static id<MTLBuffer> rings[FRAMES_IN_FLIGHT];
 static uint32_t ring_frame, ring_pos;
 static id<MTLCommandBuffer> last_committed;
 
-void mtlr_set_window(uint32_t hwnd, int width, int height) {
+static void x_set_window(uint32_t hwnd, int width, int height) {
     if (!active)
         return;
     // frames the CPU may queue ahead of the GPU: 2 by default (RT_METAL_FRAMES=1..3). With 3 a GPU-bound game ran 2-3
@@ -936,7 +958,7 @@ static void ensure_command_buffer(void) {
         const char *setting = getenv("RT_METAL_TIMING");
         timing_on = setting && atoi(setting) > 0;
     }
-    double wait_start = timing_on ? now_ms_early() : 0;
+    double wait_start = now_ms_early();
     dispatch_semaphore_wait(frames_in_flight, DISPATCH_TIME_FOREVER);
     if (timing_on) {
         double waited = now_ms_early() - wait_start;
@@ -979,7 +1001,7 @@ static void blit_to(id<MTLTexture> dst, id<MTLTexture> src, const float rect[4],
 static float gamma_lut[256][4];
 static int gamma_on;
 static id<MTLRenderPipelineState> gamma_pso;
-void mtlr_set_gamma(const uint16_t ramp[768]) {
+static void x_set_gamma(const uint16_t ramp[768]) {
     int identity = 1;
     for (int i = 0; i < 256; i++) {
         for (int channel = 0; channel < 3; channel++) {
@@ -1091,7 +1113,7 @@ void mtlr_drain_pool(void) {   // the calling thread's pool: drained and started
     frame_pool = objc_autoreleasePoolPush();
 }
 static void present_impl(int interval);
-void mtlr_present(int interval) {
+static void x_present(int interval) {
     if (!frame_pool)
         frame_pool = objc_autoreleasePoolPush();
     present_impl(interval);
@@ -1155,15 +1177,39 @@ static void log_passes_now_and_then(void) {
         pass_count = 0;
 }
 
+// RT_F2_FRAME_PACING: the shortest time between two frames on screen, in seconds (0: no pacing)
+static double frame_interval(void) {
+    static double interval = -1;
+    if (interval < 0) {
+        const char *setting = getenv("RT_FPS");
+        int fps = setting ? atoi(setting) : (rt_game.features2 & RT_F2_FRAME_PACING) ? 60 : 0;
+        interval = fps > 0 ? 1.0 / fps : 0;
+        if (fps > 0)
+            rt_log("[mtl] frames paced to %d a second", fps);
+    }
+    return interval;
+}
+// Whether the window can be seen, checked on the main thread now and then. A hidden window gets no display updates, and
+// pacing to them would slow the game down
+static int window_on_screen(void) {
+    int rt_game_window_on_screen(void);
+    static _Atomic int on_screen = 1;
+    static int frames_since;
+    if (frames_since++ % 30 == 0)
+        dispatch_async(dispatch_get_main_queue(), ^{
+            on_screen = rt_game_window_on_screen();
+        });
+    return on_screen;
+}
 // The layer for this present: its drawable stays the game's resolution (window resizes and fullscreen scale it in
 // the compositor), and sync interval 0 (D3DPRESENT_INTERVAL_IMMEDIATE, vsync off) presents as soon as rendered.
-static void set_up_layer(int interval) {
+static void set_up_layer(int interval, double pace) {
     Texture *back_texture = texture_of(backbuffer);
     // larger than the game's frame when MetalFX upscales it
     CGSize want = fx_target(back_texture->desc.width, back_texture->desc.height);
     if (!CGSizeEqualToSize(layer.drawableSize, want))
         layer.drawableSize = want;
-    BOOL sync = interval != 0;
+    BOOL sync = interval != 0 || pace > 0;
     if (layer.displaySyncEnabled != sync)
         layer.displaySyncEnabled = sync;
 }
@@ -1210,11 +1256,23 @@ static void log_frame_timing(void) {
 
 // Every 120 frames: what the renderer did in them, for the log.
 static void log_frame_counts(void) {
-    if (++debug_counts[6] % 120 == 0)
+    // frame pacing: the slowest frame of the 120 and how many took over 50 ms (seen as hitches)
+    static double last_frame_ms, worst_frame_ms, frames_ms;
+    static int slow_frames;
+    double frame_now = now_ms();
+    double frame_ms = last_frame_ms ? frame_now - last_frame_ms : 0;
+    last_frame_ms = frame_now;
+    frames_ms += frame_ms;
+    worst_frame_ms = frame_ms > worst_frame_ms ? frame_ms : worst_frame_ms;
+    slow_frames += frame_ms > 50;
+    if (++debug_counts[6] % 120 == 0) {
         rt_log("[mtl] last 120 frames: draws %d, no encoder %d, no pipeline %d, passes %d, clears %d+%d, loads skipped "
-               "%d; textures live %d (made %d, freed %d)",
+               "%d; textures live %d (made %d, freed %d); %.1f ms a frame, worst %.0f ms, %d over 50 ms",
                debug_counts[0], debug_counts[1], debug_counts[2], debug_counts[3], debug_counts[4], debug_counts[5],
-               debug_counts[7], tex_live, tex_made, tex_freed);
+               debug_counts[7], tex_live, tex_made, tex_freed, frames_ms / 120, worst_frame_ms, slow_frames);
+        frames_ms = worst_frame_ms = 0;
+        slow_frames = 0;
+    }
     if (debug_counts[6] % 120 == 0 && draw_time_fwd())
         rt_log("[mtl] draw encoding: %.2f ms per frame", (double)draw_ns_take() / 120e6);
     if (timing_on > 0 && debug_counts[6] % 120 == 0)
@@ -1232,7 +1290,8 @@ static void present_impl(int interval) {
     ensure_command_buffer();
     end_encoder();
     flush_uploads(command_buffer);
-    set_up_layer(interval);
+    double pace = window_on_screen() ? frame_interval() : 0;
+    set_up_layer(interval, pace);
     double wait_started = now_ms();
     id<CAMetalDrawable> drawable = [layer nextDrawable];
     frame_drawable_ms += now_ms() - wait_started;
@@ -1244,7 +1303,10 @@ static void present_impl(int interval) {
     }
     if (drawable) {
         copy_backbuffer_to(drawable);
-        [command_buffer presentDrawable:drawable];
+        if (pace > 0)
+            [command_buffer presentDrawable:drawable afterMinimumDuration:pace];
+        else
+            [command_buffer presentDrawable:drawable];
     }
     commit_command_buffer();
     log_frame_counts();
@@ -1407,7 +1469,7 @@ typedef struct {
 #define SFX_KEEP 3
 static SceneFxKept sfx_kept[SFX_KEEP];
 static int sfx_kept_next;
-MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16],
+static MtlTex x_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16],
                           float jx, float jy, int reset) {
     static int on = -1;
     if (on < 0) {
@@ -1701,8 +1763,11 @@ scaler_ready:
     }
     return sfx_out;
 }
-// fences: a GPU sync point the CPU can poll (D3D event queries). Command buffers are numbered as committed.
+// Fences: GPU sync points the CPU can poll. Command buffers are numbered as committed, or as recorded with the encoding
+// thread (cs_recorded)
 static uint64_t committed_seq, completed_seq;
+static uint64_t cs_recorded;   // command buffers numbered so far (recording side)
+static uint64_t cs_commit_seq;   // number of the commit the encoding thread is making (0: none)
 static double gpu_ms;   // GPU time of completed command buffers (under gpu_mutex)
 double mtlr_gpu_ms(void) {
     pthread_mutex_lock(&gpu_mutex);
@@ -1715,7 +1780,12 @@ static void commit_command_buffer(void) {
     if (!command_buffer)
         return;
     end_encoder();
-    uint64_t seq = ++committed_seq;
+    // the encoding thread (cs_on): numbered when recorded (a fence's or a present's), or now on the recording side
+    uint64_t seq = cs_commit_seq ? cs_commit_seq
+                   : cs_on       ? __atomic_add_fetch(&cs_recorded, 1, __ATOMIC_SEQ_CST)
+                                 : committed_seq + 1;
+    cs_commit_seq = 0;
+    committed_seq = seq;
     timing_command_buffers++;
     [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
         double milliseconds = (done.GPUEndTime - done.GPUStartTime) * 1e3;
@@ -1734,7 +1804,7 @@ static void commit_command_buffer(void) {
     last_committed = command_buffer;
     command_buffer = nil;
 }
-uint64_t mtlr_fence(void) {
+static uint64_t x_fence(void) {
     if (!active)
         return 0;
     commit_command_buffer();
@@ -1742,9 +1812,9 @@ uint64_t mtlr_fence(void) {
 }
 // buffer hazards: the command buffer being encoded gets seq committed_seq + 1
 uint64_t mtlr_seq_now(void) {
-    return committed_seq + 1;
+    return cs_on ? __atomic_load_n(&cs_recorded, __ATOMIC_SEQ_CST) + 1 : committed_seq + 1;
 }
-void mtlr_wait_seq(uint64_t seq) {
+static void x_wait_seq(uint64_t seq) {
     if (!active || !seq || mtlr_fence_done(seq))
         return;
     if (seq > committed_seq) {
@@ -1766,7 +1836,7 @@ void mtlr_wait_seq(uint64_t seq) {
 int mtlr_fence_done(uint64_t fence) {
     return __atomic_load_n(&completed_seq, __ATOMIC_ACQUIRE) >= fence;
 }
-void mtlr_wait_idle(void) {
+static void x_wait_idle(void) {
     commit_command_buffer();
     if (last_committed)
         [last_committed waitUntilCompleted];
@@ -1799,38 +1869,38 @@ static struct {
     int index_bytes;
 } bound;
 
-void mtlr_set_targets(const MtlTarget color[4], MtlTarget depth) {
+static void x_set_targets(const MtlTarget color[4], MtlTarget depth) {
     if (memcmp(bound.color, color, sizeof bound.color) || memcmp(&bound.depth, &depth, sizeof depth)) {
         memcpy(bound.color, color, sizeof bound.color);
         bound.depth = depth;
         bound.targets_dirty = 1;
     }
 }
-void mtlr_set_viewport(float x, float y, float width, float height, float zmin, float zmax) {
+static void x_set_viewport(float x, float y, float width, float height, float zmin, float zmax) {
     // D3D9 puts pixel centers on integer coordinates: shift by half a pixel
     bound.viewport = (MTLViewport){ x + 0.5, y + 0.5, width, height, zmin, zmax };
     bound.viewport_dirty = 1;
 }
-void mtlr_set_scissor(int x, int y, int width, int height) {
+static void x_set_scissor(int x, int y, int width, int height) {
     bound.scissor = (MTLScissorRect){ (NSUInteger)x, (NSUInteger)y, (NSUInteger)width, (NSUInteger)height };
     bound.scissor_dirty = 1;
 }
-void mtlr_set_blend(const MtlBlend targets[4], const float factor[4]) {
+static void x_set_blend(const MtlBlend targets[4], const float factor[4]) {
     memcpy(bound.blend, targets, sizeof bound.blend);
     memcpy(bound.blend_factor, factor, sizeof bound.blend_factor);
 }
-void mtlr_set_depth_stencil(const MtlDepthStencil *state) {
+static void x_set_depth_stencil(const MtlDepthStencil *state) {
     bound.depth_stencil = *state;
 }
-void mtlr_set_raster(const MtlRaster *state) {
+static void x_set_raster(const MtlRaster *state) {
     bound.raster = *state;
 }
-void mtlr_set_texture(int stage, int slot, MtlTex texture, const MtlSampler *sampler) {
+static void x_set_texture(int stage, int slot, MtlTex texture, const MtlSampler *sampler) {
     bound.tex[stage][slot] = texture;
     if (sampler)
         bound.samplers[stage][slot] = *sampler;
 }
-void mtlr_set_consts(int stage, int first, const float *values, int count) {
+static void x_set_consts(int stage, int first, const float *values, int count) {
     if (first < 0 || first + count > 256)
         return;
     memcpy(&bound.consts[stage][first * 4], values, (size_t)count * 16);
@@ -1838,21 +1908,21 @@ void mtlr_set_consts(int stage, int first, const float *values, int count) {
     if (first < bound.consts_lo[stage])
         bound.consts_lo[stage] = first;
 }
-void mtlr_set_bools(int stage, const uint32_t b[16]) {
+static void x_set_bools(int stage, const uint32_t b[16]) {
     memcpy(bound.bools[stage], b, sizeof bound.bools[stage]);
 }
-void mtlr_set_alpha_test(int func, int ref) {
+static void x_set_alpha_test(int func, int ref) {
     bound.alpha_func = func;
     bound.alpha_ref = ref;
 }
-void mtlr_set_stream(int index, uint32_t address, uint32_t stride, uint32_t rate) {
+static void x_set_stream(int index, uint32_t address, uint32_t stride, uint32_t rate) {
     bound.streams[index] = (Stream){ address, stride, rate };
 }
-void mtlr_set_indices(uint32_t address, int bytes) {
+static void x_set_indices(uint32_t address, int bytes) {
     bound.index_addr = address;
     bound.index_bytes = bytes;
 }
-void mtlr_set_shaders(uint32_t vs, uint32_t ps, uint32_t layout) {
+static void x_set_shaders(uint32_t vs, uint32_t ps, uint32_t layout) {
     bound.vs = vs;
     bound.ps = ps;
     bound.layout = layout;
@@ -2602,6 +2672,10 @@ static id<MTLRenderPipelineState> pipeline(const PsoKey *key) {
     pthread_mutex_lock(&pso_mutex);
     id<MTLRenderPipelineState> pso = (__bridge id<MTLRenderPipelineState>)map_get(&pso_map, key, sizeof *key, hash);
     void *state = pso ? NULL : map_get(&pso_state, key, sizeof *key, hash);
+    if (pso) {
+        pthread_mutex_unlock(&pso_mutex);
+        return pso;
+    }
     double started = now_ms();
     if (!pso) {
         FragmentSetup setup;
@@ -2818,23 +2892,39 @@ static int ec_off(void) {
 static id<MTLBuffer> vis_buf;
 static uint32_t vis_next;
 static int vis_on;
+// Each query's slots, one per render pass it spans. Looked up by id: a query may be encoded long after it is recorded
+#define VIS_QUERIES 4096
+#define VIS_QUERY_SLOTS 16
+static struct {
+    uint32_t id;
+    int n;   // -1: spanned too many passes to count
+    uint32_t slots[VIS_QUERY_SLOTS];
+} vis_queries[VIS_QUERIES];
+static uint32_t vis_query_next;   // ids handed out (mtlr_vis_begin's caller)
 static uint32_t *vis_slots;
 static int *vis_n, vis_max;
-void mtlr_vis_begin(uint32_t *slots, int max, int *n) {
-    vis_slots = slots;
-    vis_max = max;
-    vis_n = n;
-    *n = 0;
+static void x_vis_begin(uint32_t id) {
+    vis_queries[id % VIS_QUERIES].id = id;
+    vis_queries[id % VIS_QUERIES].n = 0;
+    vis_slots = vis_queries[id % VIS_QUERIES].slots;
+    vis_max = VIS_QUERY_SLOTS;
+    vis_n = &vis_queries[id % VIS_QUERIES].n;
     vis_on = 1;
     if (ec.vis)
         ec.vis = 2;   // the encoder still counts into the previous query's slot
 }
-void mtlr_vis_end(void) {
+static void x_vis_end(void) {
     vis_on = 0;
     vis_slots = NULL;
     vis_n = NULL;
 }
-uint64_t mtlr_vis_read(const uint32_t *slots, int n) {
+uint64_t mtlr_vis_read(uint32_t id) {
+    const uint32_t *slots = vis_queries[id % VIS_QUERIES].slots;
+    int n = vis_queries[id % VIS_QUERIES].n;
+    if (vis_queries[id % VIS_QUERIES].id != id)
+        return UINT64_MAX;   // lost: a later query has its entry
+    if (n <= 0)
+        return MTLR_VIS_NONE;
     uint64_t visible = 0;
     for (int i = 0; i < n; i++)
         if (!vis_buf || vis_next - slots[i] >= VIS_N / 2)
@@ -4001,7 +4091,7 @@ static uint64_t draw_ns_take(void) {
     draw_ns = 0;
     return total;
 }
-void mtlr_draw(int prim, uint32_t first, uint32_t count, uint32_t inst) {
+static void x_draw(int prim, uint32_t first, uint32_t count, uint32_t inst) {
     draw_first = first;
     draw_count = count;
     draw_indexed = 0;
@@ -4014,7 +4104,7 @@ void mtlr_draw(int prim, uint32_t first, uint32_t count, uint32_t inst) {
     if (started)
         draw_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started;
 }
-void mtlr_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, uint32_t inst) {
+static void x_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, uint32_t inst) {
     draw_indexed = 1;
     uint64_t started = draw_time_on() ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     if (!count || !bound.index_addr || !prepare_draw())
@@ -4173,7 +4263,7 @@ static int viewport_is_whole_target(MTLViewport viewport, uint32_t width, uint32
         return left < 1 && top < 1 && right > width - 1 && bottom > height - 1;
     return left <= 0 && top <= 0 && right >= width && bottom >= height;
 }
-void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
+static void x_clear(int flags, const float color[4], float depth, uint8_t stencil) {
     if (!active || lookahead)
         return;
     uint32_t width, height;
@@ -4279,7 +4369,7 @@ static void resolve_pass(Texture *source, Texture *dest) {
     }
     [[command_buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
 }
-void mtlr_resolve(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4]) {
+static void x_resolve(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4]) {
     Texture *source_texture = texture_of(source);
     Texture *dest_texture = texture_of(dest);
     if (!active || !source_texture || !dest_texture || !source_texture->tex || !dest_texture->tex || lookahead)
@@ -4315,7 +4405,7 @@ int mtlr_max_samples(int want) {
             return count;
     return 1;
 }
-void mtlr_copy(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4], int linear) {
+static void x_copy(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4], int linear) {
     Texture *source_texture = texture_of(source);
     Texture *dest_texture = texture_of(dest);
     if (!active || !source_texture || !dest_texture || lookahead)
@@ -4389,7 +4479,7 @@ _Static_assert(MTLBlendFactorBlendColor == 11 && MTLStencilOperationDecrementWra
 // ---------------- debugging ----------------
 // write every render target (8-bit and half-float color formats) to folder/rt_<handle>_<width>x<height>.ppm, after
 // the GPU is idle
-void mtlr_debug_dump(const char *folder) {
+static void x_debug_dump(const char *folder) {
     mtlr_wait_idle();
     // RT_METAL_DUMP_BB=1: the render target dump writes only the back buffer
     int dumped = 0;
@@ -4468,7 +4558,7 @@ void mtlr_debug_dump(const char *folder) {
 }
 
 // read a level back to host memory (waits for the GPU): render-target readback (screenshots, save thumbnails)
-void mtlr_tex_download(MtlTex handle, int face, int level, void *dst, uint32_t pitch) {
+static void x_tex_download(MtlTex handle, int face, int level, void *dst, uint32_t pitch) {
     @autoreleasepool {
         Texture *texture = texture_of(handle);
         if (!texture || !texture->tex)
@@ -4510,4 +4600,548 @@ void mtlr_tex_download(MtlTex handle, int face, int level, void *dst, uint32_t p
         [commands waitUntilCompleted];
         memcpy(dst, buffer.contents, pitch * rows);
     }
+}
+
+// ---------------- encoding thread (RT_METAL_THREAD=1) ----------------
+// State and draw calls are copied into a ring, and a thread of its own replays them into Metal. A call that asks about
+// earlier work first waits for the replay to catch up, then runs on its caller. Command buffers are numbered when their
+// fence or present is recorded, so hazards and queries need no waiting. The game runs at most one frame ahead.
+enum {
+    CS_SKIP,       CS_TARGETS, CS_VIEWPORT, CS_SCISSOR, CS_BLEND, CS_DEPTH_STENCIL, CS_RASTER, CS_TEXTURE,
+    CS_CONSTS,     CS_BOOLS,   CS_ALPHA,    CS_STREAM,  CS_INDICES, CS_SHADERS,     CS_DRAW,   CS_DRAW_INDEXED,
+    CS_CLEAR,      CS_COPY,    CS_RESOLVE,  CS_DESTROY, CS_GAMMA,   CS_PRESENT,     CS_FENCE,  CS_VIS_BEGIN,
+    CS_VIS_END,    CS_UPLOAD,
+};
+typedef struct {
+    uint32_t op, bytes;
+} CsHeader;
+#define CS_RING (8u << 20)
+static uint8_t *cs_ring;
+// (each on a cache line of its own: the two threads write them all the time)
+static uint64_t cs_head __attribute__((aligned(128)));   // bytes recorded
+static uint64_t cs_tail __attribute__((aligned(128)));   // bytes replayed, published once a batch
+static uint64_t cs_reserved __attribute__((aligned(128)));   // the record being written ends here (under cs_lock)
+static uint64_t cs_tail_seen;   // cs_tail as the recording side last read it (under cs_lock)
+static os_unfair_lock cs_lock = OS_UNFAIR_LOCK_INIT;   // recording threads, one at a time
+static pthread_mutex_t cs_mutex = PTHREAD_MUTEX_INITIALIZER;   // sleeping and waking
+static pthread_cond_t cs_work = PTHREAD_COND_INITIALIZER, cs_progress = PTHREAD_COND_INITIALIZER;
+static int cs_sleeping __attribute__((aligned(128)));   // the encoding thread waits for work
+static int cs_waiters;
+static pthread_mutex_t cs_exec = PTHREAD_MUTEX_INITIALIZER;   // held while replaying, or by a call running directly
+static dispatch_semaphore_t cs_frames;
+static __thread int cs_direct_here;   // the encoding thread, or a call running directly: no recording
+
+static int cs_recording(void) {
+    return cs_on && !cs_direct_here;
+}
+static void cs_wait_replayed(uint64_t position) {
+    if (__atomic_load_n(&cs_tail, __ATOMIC_SEQ_CST) >= position)
+        return;
+    pthread_mutex_lock(&cs_mutex);
+    __atomic_add_fetch(&cs_waiters, 1, __ATOMIC_SEQ_CST);
+    while (__atomic_load_n(&cs_tail, __ATOMIC_SEQ_CST) < position)
+        pthread_cond_wait(&cs_progress, &cs_mutex);
+    __atomic_sub_fetch(&cs_waiters, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&cs_mutex);
+}
+static void cs_replay(uint32_t op, void *payload);
+static void *cs_main(void *unused) {
+    (void)unused;
+    pthread_setname_np("Metal encoder");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    cs_direct_here = 1;
+    mtlr_drain_pool();   // starts this thread's pool (x_present drains it each frame)
+    uint64_t tail = 0;
+    for (;;) {
+        uint64_t head = __atomic_load_n(&cs_head, __ATOMIC_ACQUIRE);
+        for (int spin = 0; head == tail && spin < 4000; spin++) {   // the next call is usually microseconds away
+            __builtin_arm_yield();
+            head = __atomic_load_n(&cs_head, __ATOMIC_ACQUIRE);
+        }
+        if (head == tail) {
+            pthread_mutex_lock(&cs_mutex);
+            __atomic_store_n(&cs_sleeping, 1, __ATOMIC_SEQ_CST);
+            while ((head = __atomic_load_n(&cs_head, __ATOMIC_SEQ_CST)) == tail)
+                pthread_cond_wait(&cs_work, &cs_mutex);
+            __atomic_store_n(&cs_sleeping, 0, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&cs_mutex);
+        }
+        pthread_mutex_lock(&cs_exec);
+        while (tail != head) {
+            CsHeader *header = (CsHeader *)(cs_ring + tail % CS_RING);
+            cs_replay(header->op, header + 1);
+            tail += header->bytes;
+        }
+        __atomic_store_n(&cs_tail, tail, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&cs_waiters, __ATOMIC_SEQ_CST)) {
+            pthread_mutex_lock(&cs_mutex);
+            pthread_cond_broadcast(&cs_progress);
+            pthread_mutex_unlock(&cs_mutex);
+        }
+        pthread_mutex_unlock(&cs_exec);
+    }
+    return NULL;
+}
+// the ring may be filled up to `end` (bytes recorded): waits for the replay to free the room if not
+static void cs_make_room(uint64_t end) {
+    if (end <= cs_tail_seen + CS_RING)
+        return;
+    cs_tail_seen = __atomic_load_n(&cs_tail, __ATOMIC_SEQ_CST);
+    if (end > cs_tail_seen + CS_RING) {
+        cs_wait_replayed(end - CS_RING);
+        cs_tail_seen = __atomic_load_n(&cs_tail, __ATOMIC_SEQ_CST);
+    }
+}
+// a record of `size` bytes of arguments for op: filled by the caller, then cs_end
+static void *cs_begin(uint32_t op, uint32_t size) {
+    uint32_t bytes = (uint32_t)(sizeof(CsHeader) + size + 15) & ~15u;
+    os_unfair_lock_lock(&cs_lock);
+    if (!cs_ring) {
+        cs_ring = malloc(CS_RING);
+        cs_frames = dispatch_semaphore_create(1);
+        pthread_t thread;
+        pthread_create(&thread, NULL, cs_main, NULL);
+        pthread_detach(thread);
+        rt_log("[mtl] encoding on a thread of its own (RT_METAL_THREAD)");
+    }
+    uint64_t head = cs_head;
+    uint32_t offset = (uint32_t)(head % CS_RING);
+    if (offset + bytes > CS_RING) {   // no room before the ring's end: skip to its start
+        uint32_t pad = CS_RING - offset;
+        cs_make_room(head + pad);
+        *(CsHeader *)(cs_ring + offset) = (CsHeader){ CS_SKIP, pad };
+        head += pad;
+        offset = 0;
+    }
+    cs_make_room(head + bytes);
+    CsHeader *header = (CsHeader *)(cs_ring + offset);
+    *header = (CsHeader){ op, bytes };
+    cs_reserved = head + bytes;
+    return header + 1;
+}
+static void cs_end(void) {
+    __atomic_store_n(&cs_head, cs_reserved, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&cs_sleeping, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&cs_mutex);
+        pthread_cond_signal(&cs_work);
+        pthread_mutex_unlock(&cs_mutex);
+    }
+    os_unfair_lock_unlock(&cs_lock);
+}
+// waits for everything recorded so far, then holds the replay off while the caller runs
+static void cs_sync_begin(void) {
+    cs_wait_replayed(__atomic_load_n(&cs_head, __ATOMIC_SEQ_CST));
+    pthread_mutex_lock(&cs_exec);
+    cs_direct_here = 1;
+}
+static void cs_sync_end(void) {
+    cs_direct_here = 0;
+    pthread_mutex_unlock(&cs_exec);
+}
+
+typedef struct { MtlTarget color[4], depth; } CsTargets;
+typedef struct { float x, y, width, height, zmin, zmax; } CsViewport;
+typedef struct { int x, y, width, height; } CsScissor;
+typedef struct { MtlBlend targets[4]; float factor[4]; } CsBlend;
+typedef struct { int stage, slot, has_sampler; MtlTex texture; MtlSampler sampler; } CsTexture;
+typedef struct { int stage, first, count; float values[]; } CsConsts;
+typedef struct { int stage; uint32_t b[16]; } CsBools;
+typedef struct { int index; uint32_t address, stride, rate; } CsStream;
+typedef struct { uint32_t vs, ps, layout; } CsShaders;
+typedef struct { int prim; uint32_t first, count; int32_t base; uint32_t instances; } CsDraw;
+typedef struct { int flags, has_color; float color[4], depth; uint8_t stencil; } CsClear;
+typedef struct { MtlTex source, dest; int source_rect[4], dest_rect[4], linear; } CsCopy;
+typedef struct { int interval; uint64_t seq; } CsPresent;
+typedef struct { MtlTex handle; int face, level; MTLRegion region; void *staging; uint32_t pitch, slice; } CsUpload;
+
+static void cs_replay(uint32_t op, void *payload) {
+    switch (op) {
+    case CS_SKIP:
+        break;
+    case CS_TARGETS: {
+        CsTargets *a = payload;
+        x_set_targets(a->color, a->depth);
+        break;
+    }
+    case CS_VIEWPORT: {
+        CsViewport *a = payload;
+        x_set_viewport(a->x, a->y, a->width, a->height, a->zmin, a->zmax);
+        break;
+    }
+    case CS_SCISSOR: {
+        CsScissor *a = payload;
+        x_set_scissor(a->x, a->y, a->width, a->height);
+        break;
+    }
+    case CS_BLEND: {
+        CsBlend *a = payload;
+        x_set_blend(a->targets, a->factor);
+        break;
+    }
+    case CS_DEPTH_STENCIL:
+        x_set_depth_stencil(payload);
+        break;
+    case CS_RASTER:
+        x_set_raster(payload);
+        break;
+    case CS_TEXTURE: {
+        CsTexture *a = payload;
+        x_set_texture(a->stage, a->slot, a->texture, a->has_sampler ? &a->sampler : NULL);
+        break;
+    }
+    case CS_CONSTS: {
+        CsConsts *a = payload;
+        x_set_consts(a->stage, a->first, a->values, a->count);
+        break;
+    }
+    case CS_BOOLS: {
+        CsBools *a = payload;
+        x_set_bools(a->stage, a->b);
+        break;
+    }
+    case CS_ALPHA: {
+        int *a = payload;
+        x_set_alpha_test(a[0], a[1]);
+        break;
+    }
+    case CS_STREAM: {
+        CsStream *a = payload;
+        x_set_stream(a->index, a->address, a->stride, a->rate);
+        break;
+    }
+    case CS_INDICES: {
+        uint32_t *a = payload;
+        x_set_indices(a[0], (int)a[1]);
+        break;
+    }
+    case CS_SHADERS: {
+        CsShaders *a = payload;
+        x_set_shaders(a->vs, a->ps, a->layout);
+        break;
+    }
+    case CS_DRAW: {
+        CsDraw *a = payload;
+        x_draw(a->prim, a->first, a->count, a->instances);
+        break;
+    }
+    case CS_DRAW_INDEXED: {
+        CsDraw *a = payload;
+        x_draw_indexed(a->prim, a->first, a->count, a->base, a->instances);
+        break;
+    }
+    case CS_CLEAR: {
+        CsClear *a = payload;
+        x_clear(a->flags, a->has_color ? a->color : NULL, a->depth, a->stencil);
+        break;
+    }
+    case CS_COPY: {
+        CsCopy *a = payload;
+        x_copy(a->source, a->source_rect, a->dest, a->dest_rect, a->linear);
+        break;
+    }
+    case CS_RESOLVE: {
+        CsCopy *a = payload;
+        x_resolve(a->source, a->source_rect, a->dest, a->dest_rect);
+        break;
+    }
+    case CS_DESTROY:
+        x_tex_destroy(*(MtlTex *)payload);
+        break;
+    case CS_GAMMA:
+        x_set_gamma(payload);
+        break;
+    case CS_PRESENT: {
+        CsPresent *a = payload;
+        cs_commit_seq = a->seq;
+        x_present(a->interval);
+        if (cs_commit_seq && active) {   // an empty one, so its number completes
+            ensure_command_buffer();
+            commit_command_buffer();
+            cs_commit_seq = 0;
+        }
+        dispatch_semaphore_signal(cs_frames);
+        break;
+    }
+    case CS_FENCE:
+        cs_commit_seq = *(uint64_t *)payload;
+        ensure_command_buffer();
+        commit_command_buffer();
+        cs_commit_seq = 0;
+        break;
+    case CS_VIS_BEGIN:
+        x_vis_begin(*(uint32_t *)payload);
+        break;
+    case CS_VIS_END:
+        x_vis_end();
+        break;
+    case CS_UPLOAD: {
+        CsUpload *a = payload;
+        id<MTLBuffer> staging = CFBridgingRelease(a->staging);
+        Texture *texture = texture_of(a->handle);
+        if (texture && texture->tex)
+            append_upload(texture, a->face, a->level, a->region, staging, a->pitch, a->slice);
+        break;
+    }
+    }
+}
+static void cs_record_upload(MtlTex handle, int face, int level, MTLRegion region, id<MTLBuffer> staging,
+                             uint32_t pitch, uint32_t slice) {
+    CsUpload *a = cs_begin(CS_UPLOAD, sizeof *a);
+    *a = (CsUpload){ handle, face, level, region, (void *)CFBridgingRetain(staging), pitch, slice };
+    cs_end();
+}
+
+// ---- the entry points: recorded, or run here ----
+void mtlr_set_targets(const MtlTarget color[4], MtlTarget depth) {
+    if (!cs_recording())
+        return x_set_targets(color, depth);
+    CsTargets *a = cs_begin(CS_TARGETS, sizeof *a);
+    memcpy(a->color, color, sizeof a->color);
+    a->depth = depth;
+    cs_end();
+}
+void mtlr_set_viewport(float x, float y, float width, float height, float zmin, float zmax) {
+    if (!cs_recording())
+        return x_set_viewport(x, y, width, height, zmin, zmax);
+    CsViewport *a = cs_begin(CS_VIEWPORT, sizeof *a);
+    *a = (CsViewport){ x, y, width, height, zmin, zmax };
+    cs_end();
+}
+void mtlr_set_scissor(int x, int y, int width, int height) {
+    if (!cs_recording())
+        return x_set_scissor(x, y, width, height);
+    CsScissor *a = cs_begin(CS_SCISSOR, sizeof *a);
+    *a = (CsScissor){ x, y, width, height };
+    cs_end();
+}
+void mtlr_set_blend(const MtlBlend targets[4], const float factor[4]) {
+    if (!cs_recording())
+        return x_set_blend(targets, factor);
+    CsBlend *a = cs_begin(CS_BLEND, sizeof *a);
+    memcpy(a->targets, targets, sizeof a->targets);
+    memcpy(a->factor, factor, sizeof a->factor);
+    cs_end();
+}
+void mtlr_set_depth_stencil(const MtlDepthStencil *state) {
+    if (!cs_recording())
+        return x_set_depth_stencil(state);
+    *(MtlDepthStencil *)cs_begin(CS_DEPTH_STENCIL, sizeof *state) = *state;
+    cs_end();
+}
+void mtlr_set_raster(const MtlRaster *state) {
+    if (!cs_recording())
+        return x_set_raster(state);
+    *(MtlRaster *)cs_begin(CS_RASTER, sizeof *state) = *state;
+    cs_end();
+}
+void mtlr_set_texture(int stage, int slot, MtlTex texture, const MtlSampler *sampler) {
+    if (!cs_recording())
+        return x_set_texture(stage, slot, texture, sampler);
+    CsTexture *a = cs_begin(CS_TEXTURE, sizeof *a);
+    a->stage = stage;
+    a->slot = slot;
+    a->texture = texture;
+    a->has_sampler = sampler != NULL;
+    if (sampler)
+        a->sampler = *sampler;
+    cs_end();
+}
+void mtlr_set_consts(int stage, int first, const float *values, int count) {
+    if (!cs_recording())
+        return x_set_consts(stage, first, values, count);
+    if (count <= 0 || count > 256)
+        return;
+    CsConsts *a = cs_begin(CS_CONSTS, sizeof *a + (uint32_t)count * 16);
+    a->stage = stage;
+    a->first = first;
+    a->count = count;
+    memcpy(a->values, values, (size_t)count * 16);
+    cs_end();
+}
+void mtlr_set_bools(int stage, const uint32_t b[16]) {
+    if (!cs_recording())
+        return x_set_bools(stage, b);
+    CsBools *a = cs_begin(CS_BOOLS, sizeof *a);
+    a->stage = stage;
+    memcpy(a->b, b, sizeof a->b);
+    cs_end();
+}
+void mtlr_set_alpha_test(int func, int ref) {
+    if (!cs_recording())
+        return x_set_alpha_test(func, ref);
+    int *a = cs_begin(CS_ALPHA, 2 * sizeof(int));
+    a[0] = func;
+    a[1] = ref;
+    cs_end();
+}
+void mtlr_set_stream(int index, uint32_t address, uint32_t stride, uint32_t rate) {
+    if (!cs_recording())
+        return x_set_stream(index, address, stride, rate);
+    *(CsStream *)cs_begin(CS_STREAM, sizeof(CsStream)) = (CsStream){ index, address, stride, rate };
+    cs_end();
+}
+void mtlr_set_indices(uint32_t address, int bytes) {
+    if (!cs_recording())
+        return x_set_indices(address, bytes);
+    uint32_t *a = cs_begin(CS_INDICES, 8);
+    a[0] = address;
+    a[1] = (uint32_t)bytes;
+    cs_end();
+}
+void mtlr_set_shaders(uint32_t vs, uint32_t ps, uint32_t layout) {
+    if (!cs_recording())
+        return x_set_shaders(vs, ps, layout);
+    *(CsShaders *)cs_begin(CS_SHADERS, sizeof(CsShaders)) = (CsShaders){ vs, ps, layout };
+    cs_end();
+}
+void mtlr_draw(int prim, uint32_t first, uint32_t count, uint32_t instances) {
+    if (!cs_recording())
+        return x_draw(prim, first, count, instances);
+    *(CsDraw *)cs_begin(CS_DRAW, sizeof(CsDraw)) = (CsDraw){ prim, first, count, 0, instances };
+    cs_end();
+}
+void mtlr_draw_indexed(int prim, uint32_t first, uint32_t count, int32_t base, uint32_t instances) {
+    if (!cs_recording())
+        return x_draw_indexed(prim, first, count, base, instances);
+    *(CsDraw *)cs_begin(CS_DRAW_INDEXED, sizeof(CsDraw)) = (CsDraw){ prim, first, count, base, instances };
+    cs_end();
+}
+void mtlr_clear(int flags, const float color[4], float depth, uint8_t stencil) {
+    if (!cs_recording())
+        return x_clear(flags, color, depth, stencil);
+    CsClear *a = cs_begin(CS_CLEAR, sizeof *a);
+    a->flags = flags;
+    a->has_color = color != NULL;
+    if (color)
+        memcpy(a->color, color, sizeof a->color);
+    a->depth = depth;
+    a->stencil = stencil;
+    cs_end();
+}
+static void cs_record_copy(uint32_t op, MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4],
+                           int linear) {
+    CsCopy *a = cs_begin(op, sizeof *a);
+    a->source = source;
+    a->dest = dest;
+    memcpy(a->source_rect, source_rect, sizeof a->source_rect);
+    memcpy(a->dest_rect, dest_rect, sizeof a->dest_rect);
+    a->linear = linear;
+    cs_end();
+}
+void mtlr_copy(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4], int linear) {
+    if (!cs_recording())
+        return x_copy(source, source_rect, dest, dest_rect, linear);
+    cs_record_copy(CS_COPY, source, source_rect, dest, dest_rect, linear);
+}
+void mtlr_resolve(MtlTex source, const int source_rect[4], MtlTex dest, const int dest_rect[4]) {
+    if (!cs_recording())
+        return x_resolve(source, source_rect, dest, dest_rect);
+    cs_record_copy(CS_RESOLVE, source, source_rect, dest, dest_rect, 0);
+}
+void mtlr_tex_destroy(MtlTex handle) {
+    if (!cs_recording())
+        return x_tex_destroy(handle);
+    *(MtlTex *)cs_begin(CS_DESTROY, sizeof handle) = handle;
+    cs_end();
+}
+void mtlr_set_gamma(const uint16_t ramp[768]) {
+    if (!cs_recording())
+        return x_set_gamma(ramp);
+    memcpy(cs_begin(CS_GAMMA, 768 * sizeof *ramp), ramp, 768 * sizeof *ramp);
+    cs_end();
+}
+void mtlr_present(int interval) {
+    if (!cs_recording())
+        return x_present(interval);
+    CsPresent *a = cs_begin(CS_PRESENT, sizeof *a);
+    a->interval = interval;
+    a->seq = __atomic_add_fetch(&cs_recorded, 1, __ATOMIC_SEQ_CST);
+    cs_end();
+    mtlr_drain_pool();   // this thread's own
+    dispatch_semaphore_wait(cs_frames, DISPATCH_TIME_FOREVER);   // at most a frame ahead of the replay
+}
+uint64_t mtlr_fence(void) {
+    if (!cs_recording())
+        return x_fence();
+    if (!active)
+        return 0;
+    uint64_t *a = cs_begin(CS_FENCE, sizeof *a);
+    uint64_t seq = *a = __atomic_add_fetch(&cs_recorded, 1, __ATOMIC_SEQ_CST);
+    cs_end();
+    return seq;
+}
+void mtlr_wait_seq(uint64_t seq) {
+    if (!cs_recording())
+        return x_wait_seq(seq);
+    if (!active || !seq || mtlr_fence_done(seq))
+        return;
+    if (seq > __atomic_load_n(&cs_recorded, __ATOMIC_SEQ_CST))
+        mtlr_fence();   // still being recorded: submit it
+    double started = now_ms();
+    while (!mtlr_fence_done(seq)) {
+        if (now_ms() - started > 1000) {
+            static int logged;
+            if (logged++ < 5)
+                rt_log("[mtl] buffer still in use by the GPU after 1 s (seq %llu)", (unsigned long long)seq);
+            return;
+        }
+        usleep(20);
+    }
+}
+uint32_t mtlr_vis_begin(void) {
+    uint32_t id = __atomic_add_fetch(&vis_query_next, 1, __ATOMIC_SEQ_CST);
+    if (!id)
+        id = __atomic_add_fetch(&vis_query_next, 1, __ATOMIC_SEQ_CST);   // 0 is "none" to callers
+    if (!cs_recording())
+        x_vis_begin(id);
+    else {
+        *(uint32_t *)cs_begin(CS_VIS_BEGIN, sizeof id) = id;
+        cs_end();
+    }
+    return id;
+}
+void mtlr_vis_end(void) {
+    if (!cs_recording())
+        return x_vis_end();
+    cs_begin(CS_VIS_END, 0);
+    cs_end();
+}
+// calls that ask about earlier work, or change what the replay uses
+void mtlr_set_window(uint32_t hwnd, int width, int height) {
+    if (!cs_recording())
+        return x_set_window(hwnd, width, height);
+    cs_sync_begin();
+    x_set_window(hwnd, width, height);
+    cs_sync_end();
+}
+MtlTex mtlr_scene_upscale(MtlTex src, uint32_t ow, uint32_t oh, MtlTex depth, MtlTex fp_depth, const float reproj[16],
+                          float jx, float jy, int reset) {
+    // ponytail: waits for the replay each frame when upscaling (RT_RENDER_SCALE < 1)
+    if (!cs_recording())
+        return x_scene_upscale(src, ow, oh, depth, fp_depth, reproj, jx, jy, reset);
+    cs_sync_begin();
+    MtlTex result = x_scene_upscale(src, ow, oh, depth, fp_depth, reproj, jx, jy, reset);
+    cs_sync_end();
+    return result;
+}
+void mtlr_debug_dump(const char *folder) {
+    if (!cs_recording())
+        return x_debug_dump(folder);
+    cs_sync_begin();
+    x_debug_dump(folder);
+    cs_sync_end();
+}
+void mtlr_tex_download(MtlTex handle, int face, int level, void *dst, uint32_t pitch) {
+    if (!cs_recording())
+        return x_tex_download(handle, face, level, dst, pitch);
+    cs_sync_begin();
+    x_tex_download(handle, face, level, dst, pitch);
+    cs_sync_end();
+}
+void mtlr_wait_idle(void) {
+    if (!cs_recording())
+        return x_wait_idle();
+    cs_sync_begin();
+    x_wait_idle();
+    cs_sync_end();
 }

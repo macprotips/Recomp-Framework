@@ -54,6 +54,11 @@ SHIM(gdiplus_GdipCreateBitmapFromFile, 2) {
         wr32(ARG(1), 0);
     return 10;   // FileNotFound
 }
+SHIM(gdiplus_GdipCreateBitmapFromStream, 2) {   // (IStream *, GpBitmap **): no decoder yet
+    if (ARG(1))
+        wr32(ARG(1), 0);
+    return 1;   // GenericError
+}
 SHIM(gdiplus_GdipCloneImage, 2) {
     if (ARG(1))
         wr32(ARG(1), 0);
@@ -249,4 +254,162 @@ SHIM(advapi32_RegSetValueExA, 6) {
 }
 SHIM(powrprof_CallNtPowerInformation, 5) {
     return 0xC0000001u;
+}
+
+// ---- functions with no Mac counterpart: each answers as if the feature is absent, and logs its first call ----
+#define ABSENT(sym, n, ret, error)                                                                                     \
+    SHIM(sym, n) {                                                                                                     \
+        static int once;                                                                                               \
+        if (!once++)                                                                                                   \
+            rt_log("[absent] %s", #sym);                                                                               \
+        if (error)                                                                                                     \
+            LAST_ERROR = (error);                                                                                      \
+        return (ret);                                                                                                  \
+    }
+#define INVALID_HANDLE_VALUE 0xFFFFFFFFu
+#define ERROR_NOT_SUPPORTED 50u
+#define ERROR_FILE_NOT_FOUND 2u
+#define ERROR_RESOURCE_TYPE_NOT_FOUND 1813u
+// named pipes (a tools/editor link), device control, directory watching, thread contexts (crash dumps)
+ABSENT(kernel32_CreateNamedPipeA, 8, INVALID_HANDLE_VALUE, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_ConnectNamedPipe, 2, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_DisconnectNamedPipe, 1, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_GetNamedPipeHandleStateA, 7, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_SetNamedPipeHandleState, 4, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_DeviceIoControl, 8, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_ReadDirectoryChangesW, 8, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_GetThreadContext, 2, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_SetThreadContext, 2, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_OpenThread, 3, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_OpenMutexA, 3, 0, ERROR_FILE_NOT_FOUND)   // no other instance holds it
+ABSENT(kernel32_GetThreadPriority, 1, 0, 0)                // THREAD_PRIORITY_NORMAL
+ABSENT(kernel32_SetThreadPriorityBoost, 2, 1, 0)
+ABSENT(kernel32_IsBadWritePtr, 2, 0, 0)                    // writable
+ABSENT(kernel32_SetFileAttributesA, 2, 1, 0)
+// DuplicateHandle(source process, source, target process, *target, access, inherit, options): the same handle
+SHIM(kernel32_DuplicateHandle, 7) {
+    if (ARG(3))
+        wr32(ARG(3), ARG(1));
+    return 1;
+}
+// GetLogicalDriveStringsA(length, buffer): one drive, "C:\" (double-terminated)
+SHIM(kernel32_GetLogicalDriveStringsA, 2) {
+    static const char drives[] = "C:\\\0";
+    if (ARG(0) < sizeof drives)
+        return sizeof drives;
+    memcpy(G2H(ARG(1)), drives, sizeof drives);
+    return sizeof drives - 1;
+}
+// GetSystemPowerStatus(SYSTEM_POWER_STATUS*): on mains power, battery unknown
+SHIM(kernel32_GetSystemPowerStatus, 1) {
+    uint8_t *status = PTR(0);
+    status[0] = 1;      // ACLineStatus: online
+    status[1] = 128;    // BatteryFlag: no system battery
+    status[2] = 255;    // BatteryLifePercent: unknown
+    status[3] = 0;
+    wr32(ARG(0) + 4, 0xFFFFFFFFu);   // BatteryLifeTime
+    wr32(ARG(0) + 8, 0xFFFFFFFFu);   // BatteryFullLifeTime
+    return 1;
+}
+// version resources: none
+ABSENT(version_GetFileVersionInfoSizeA, 2, 0, ERROR_RESOURCE_TYPE_NOT_FOUND)
+ABSENT(version_GetFileVersionInfoA, 4, 0, ERROR_RESOURCE_TYPE_NOT_FOUND)
+ABSENT(version_VerQueryValueA, 4, 0, 0)
+// user32 / gdi32 the splash screen and tools use
+ABSENT(user32_UpdateLayeredWindow, 9, 1, 0)
+ABSENT(user32_LoadImageA, 6, 0, ERROR_FILE_NOT_FOUND)
+ABSENT(user32_LockWorkStation, 0, 0, ERROR_NOT_SUPPORTED)
+ABSENT(user32_RegisterDeviceNotificationA, 3, 1, 0)        // a non-null HDEVNOTIFY; no notifications come
+ABSENT(user32_UnregisterClassA, 2, 1, 0)
+ABSENT(gdi32_ExtEscape, 6, 0, 0)
+ABSENT(gdi32_GetPixel, 3, 0xFFFFFFFFu, 0)                  // CLR_INVALID
+ABSENT(gdi32_SetPixel, 4, 0xFFFFFFFFu, 0)
+ABSENT(gdi32_SetStretchBltMode, 2, 1, 0)
+ABSENT(gdi32_StretchBlt, 11, 1, 0)
+// routing and cookies (online features)
+ABSENT(iphlpapi_GetBestInterface, 2, ERROR_NOT_SUPPORTED, 0)
+ABSENT(iphlpapi_GetBestInterfaceEx, 2, ERROR_NOT_SUPPORTED, 0)
+ABSENT(iphlpapi_GetBestRoute, 3, ERROR_NOT_SUPPORTED, 0)
+ABSENT(iphlpapi_GetIpAddrTable, 3, ERROR_NOT_SUPPORTED, 0)
+ABSENT(wininet_InternetGetCookieExA, 6, 0, ERROR_NOT_SUPPORTED)
+ABSENT(wininet_InternetSetCookieExA, 5, 0, ERROR_NOT_SUPPORTED)
+// Winsock 2 overlapped/event I/O (multiplayer): sockets of this kind don't open
+#define WSA_INVALID_EVENT 0u
+#define WSAEOPNOTSUPP 10045u
+#define SOCKET_ERROR 0xFFFFFFFFu
+ABSENT(ws2_32_WSASocketA, 6, INVALID_HANDLE_VALUE, WSAEOPNOTSUPP)   // INVALID_SOCKET
+ABSENT(ws2_32_WSACreateEvent, 0, WSA_INVALID_EVENT, WSAEOPNOTSUPP)
+ABSENT(ws2_32_WSACloseEvent, 1, 1, 0)
+ABSENT(ws2_32_WSAResetEvent, 1, 1, 0)
+ABSENT(ws2_32_WSAWaitForMultipleEvents, 5, 0x102u, 0)             // WSA_WAIT_TIMEOUT
+ABSENT(ws2_32_WSAGetOverlappedResult, 5, 0, WSAEOPNOTSUPP)
+ABSENT(ws2_32_WSARecvFrom, 9, SOCKET_ERROR, WSAEOPNOTSUPP)
+ABSENT(ws2_32_WSASendTo, 9, SOCKET_ERROR, WSAEOPNOTSUPP)
+// waveOut (Bink's fallback sound output): no wave device, so Bink plays through what else it has
+#define MMSYSERR_NODRIVER 6u
+#define MMSYSERR_INVALHANDLE 5u
+ABSENT(winmm_waveOutOpen, 6, MMSYSERR_NODRIVER, 0)
+ABSENT(winmm_waveOutClose, 1, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutPause, 1, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutRestart, 1, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutReset, 1, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutSetVolume, 2, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutPrepareHeader, 3, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutUnprepareHeader, 3, MMSYSERR_INVALHANDLE, 0)
+ABSENT(winmm_waveOutWrite, 3, MMSYSERR_INVALHANDLE, 0)
+// VariantInit(VARIANT*): VT_EMPTY
+SHIM(oleaut32_ord8, 1) {
+    if (ARG(0))
+        memset(G2H(ARG(0)), 0, 16);
+    return 0;
+}
+// CryptoAPI: no provider opens (systemdetection.dll checks for one)
+#define NTE_BAD_KEYSET 0x80090016u
+ABSENT(advapi32_CryptAcquireContextW, 5, 0, NTE_BAD_KEYSET)
+ABSENT(advapi32_CryptReleaseContext, 2, 1, 0)
+ABSENT(advapi32_CryptGenKey, 4, 0, NTE_BAD_KEYSET)
+ABSENT(advapi32_CryptDestroyKey, 1, 1, 0)
+ABSENT(advapi32_CryptEncrypt, 7, 0, NTE_BAD_KEYSET)
+ABSENT(advapi32_CryptDecrypt, 6, 0, NTE_BAD_KEYSET)
+ABSENT(kernel32_HeapQueryInformation, 5, 0, ERROR_NOT_SUPPORTED)
+ABSENT(kernel32_IsBadReadPtr, 2, 0, 0)   // readable
+// glGetString: NULL (no context), or with RT_F2_GL_STRINGS a GL 2.1 driver's strings for hardware probes
+SHIM(opengl32_glGetString, 1) {
+    static uint32_t vendor, renderer, version, extensions, shading_language;
+    if (!(rt_game.features2 & RT_F2_GL_STRINGS))
+        return 0;
+    if (!vendor) {
+        vendor = gstrdup("Apple");
+        renderer = gstrdup("Apple GPU");
+        version = gstrdup("2.1");
+        extensions = gstrdup("GL_ARB_fragment_program GL_ARB_fragment_shader GL_ARB_vertex_program "
+                             "GL_ARB_vertex_shader GL_ARB_shading_language_100 GL_EXT_gpu_shader4");
+        shading_language = gstrdup("1.20");
+    }
+    switch (ARG(0)) {
+    case 0x1F00:   // GL_VENDOR
+        return vendor;
+    case 0x1F01:   // GL_RENDERER
+        return renderer;
+    case 0x1F02:   // GL_VERSION
+        return version;
+    case 0x1F03:   // GL_EXTENSIONS
+        return extensions;
+    case 0x8B8C:   // GL_SHADING_LANGUAGE_VERSION
+        return shading_language;
+    }
+    return 0;
+}
+// VariantChangeType (12): can't convert. Get/Set/CreateErrorInfo (200-202): no error objects
+ABSENT(oleaut32_ord12, 4, 0x80020005u, 0)   // DISP_E_TYPEMISMATCH
+SHIM(oleaut32_ord200, 2) {
+    if (ARG(1))
+        wr32(ARG(1), 0);
+    return 1;   // S_FALSE: no error object
+}
+ABSENT(oleaut32_ord201, 2, 0, 0)
+SHIM(oleaut32_ord202, 1) {
+    if (ARG(0))
+        wr32(ARG(0), 0);
+    return 0x80004001u;   // E_NOTIMPL
 }

@@ -47,7 +47,9 @@ void mtlr_tex_destroy(MtlTex handle);
 const MtlTexDesc *mtlr_tex_desc(MtlTex handle);
 // rows of a mip level (face for cubes, slice range for volumes) from host memory; pitch = bytes per row (per block
 // row for compressed formats), slice = bytes per slice for volumes
-void mtlr_tex_upload(MtlTex handle, int face, int level, const void *data, uint32_t pitch, uint32_t slice);
+// slices first..first+count-1 of a level (count 0: through the last; 2D: face's whole level); data at slice first
+void mtlr_tex_upload(MtlTex handle, int face, int level, uint32_t first, uint32_t count, const void *data,
+                     uint32_t pitch, uint32_t slice);
 void mtlr_tex_upload_rect(MtlTex handle, int face, int level, int x, int y, int w, int h, const void *data,
                           uint32_t pitch);
 int mtlr_tex_texel_bytes(MtlTex handle, int *block);   // bytes per texel (per block for compressed formats), block size
@@ -203,13 +205,13 @@ double mtlr_gpu_ms(void);   // GPU time of the command buffers completed since t
 // returns once the GPU finished it (a lock without DISCARD / NOOVERWRITE of a buffer the GPU may still read)
 uint64_t mtlr_seq_now(void);
 void mtlr_wait_seq(uint64_t seq);
-// occlusion queries: the samples that pass the depth test in the draws between begin and end are counted into slots
-// (one per render pass the query spans; `slots`, `n` are the caller's and are filled as draws happen: n = 0 means
-// nothing was drawn). mtlr_vis_read sums them: valid once the command buffer current at mtlr_vis_end (mtlr_seq_now)
-// has completed (mtlr_fence_done); UINT64_MAX when the result was lost (read too late): treat it as visible.
-void mtlr_vis_begin(uint32_t *slots, int max, int *n);
+// Occlusion queries count the samples drawn between begin (which returns the id) and end. Read once the command buffer
+// current at mtlr_vis_end has completed: the count, MTLR_VIS_NONE when nothing could be counted, or UINT64_MAX when
+// read too late. Treat both as visible.
+#define MTLR_VIS_NONE (UINT64_MAX - 1)
+uint32_t mtlr_vis_begin(void);
 void mtlr_vis_end(void);
-uint64_t mtlr_vis_read(const uint32_t *slots, int n);
+uint64_t mtlr_vis_read(uint32_t id);
 // shaders as Metal source batches (mtlr_load_shaders given a folder of batch_*.metal): wait until all are compiled
 void mtlr_wait_shaders(void);
 // the Metal device only: load and compile shaders without a game (returns 0 without Metal)

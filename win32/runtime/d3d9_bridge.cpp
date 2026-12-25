@@ -660,6 +660,22 @@ uint32_t m_LockBox(CPU *c, ComObj *self, const ComMethod *m) {
     rt_log("[d3d9] volume texture locks are not bridged yet");
     return (uint32_t)D3DERR_INVALIDCALL;
 }
+// (level, D3DLOCKED_BOX *, const D3DBOX *, flags): only for backends that lock into guest memory (Metal)
+uint32_t m_VolTexLockBox(CPU *c, ComObj *self, const ComMethod *m) {
+    auto *texture = static_cast<IDirect3DVolumeTexture9 *>((void *)reinterpret_cast<Wrap *>(self)->host);
+    D3DLOCKED_BOX host_locked = {};
+    HRESULT hr = texture->LockBox(M(1), &host_locked, (const D3DBOX *)gp(M(3)), M(4));   // D3DBOX: six UINTs
+    if (FAILED(hr))
+        return (uint32_t)hr;
+    if (!in_guest(host_locked.pBits)) {
+        texture->UnlockBox(M(1));
+        return m_LockBox(c, self, m);
+    }
+    wr32(M(2), (uint32_t)host_locked.RowPitch);
+    wr32(M(2) + 4, (uint32_t)host_locked.SlicePitch);
+    wr32(M(2) + 8, H2G(host_locked.pBits));
+    return 0;
+}
 
 // ---------------- method tables ----------------
 #define FWD(name, sig, idx) { name, (uint8_t)(1 + sizeof(sig) - 1 - count_O(sig)), forward, 0, sig, idx }
@@ -833,7 +849,7 @@ const ComMethod volume_tex_m[] = { UNK,
                                    BASETEX,
                                    FWD("GetLevelDesc", "up", 17),
                                    FWD("GetVolumeLevel", "uOv", 18),
-                                   SPC("LockBox", 5, m_LockBox),
+                                   SPC("LockBox", 5, m_VolTexLockBox),
                                    FWD("UnlockBox", "u", 20),
                                    FWD("AddDirtyBox", "p", 21) };
 const ComMethod volume_m[] = { UNK,

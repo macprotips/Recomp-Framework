@@ -18,6 +18,8 @@ def dll_key(dll):
     lower = dll.lower()
     if lower.startswith(CRT_DLLS):
         return "crt"
+    if lower == "uplay_r1_loader.dll":   # Ubisoft's R1 API before Ubisoft Connect renamed its DLL: the same API
+        return "upc_r1_loader"
     if lower.endswith(".dll"):
         return lower[:-4]
     return lower

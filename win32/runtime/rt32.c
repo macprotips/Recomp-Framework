@@ -47,6 +47,10 @@ void rt_fatal(const char *fmt, ...) {
 #define VM_HI 0xFF000000u   // host-function trampolines live above
 #define VM_UNITS ((VM_HI - VM_LO) / VM_GRAN)
 static uint32_t vm_owner[VM_UNITS];   // unit -> first unit of its allocation + 1 (0 = free)
+static uint32_t vm_freed_ms[VM_UNITS];   // when the unit was last freed (crash reports: a read of freed memory)
+static uint32_t vm_now_ms(void) {
+    return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
+}
 static uint32_t vm_len[VM_UNITS];   // at the first unit: allocation length in units
 static uint8_t vm_commit_prot[VM_UNITS];
 static uint8_t vm_dirty[VM_UNITS];   // released since its last use: zero it before handing it out
@@ -166,9 +170,11 @@ int gvm_free(uint32_t addr) {
         return 0;
     }
     uint32_t units = vm_len[unit];
+    uint32_t now = vm_now_ms();
     for (uint32_t k = 0; k < units; k++) {
         vm_owner[unit + k] = 0;
         vm_dirty[unit + k] = 1;
+        vm_freed_ms[unit + k] = now;
     }
     mprotect(G2H(addr), (size_t)units * VM_GRAN, PROT_READ | PROT_WRITE);
     madvise(G2H(addr), (size_t)units * VM_GRAN, MADV_FREE_REUSABLE);   // give the pages back; zeroed on reuse
@@ -1136,6 +1142,16 @@ static void crash_handler(int sig, siginfo_t *info, void *context) {
     if (fault_address >= GUEST_BASE && fault_address < GUEST_BASE + (1ull << 32))
         fprintf(stderr, " (guest 0x%x)", (uint32_t)(fault_address - GUEST_BASE));
     fprintf(stderr, "\n");
+    uint32_t guest_address = (uint32_t)(fault_address - GUEST_BASE);
+    if (fault_address >= GUEST_BASE && guest_address >= VM_LO && guest_address < VM_HI) {
+        uint32_t unit = (guest_address - VM_LO) / VM_GRAN;
+        if (vm_owner[unit])
+            fprintf(stderr, "[rt] guest memory there: allocated (from 0x%x)\n", VM_LO + (vm_owner[unit] - 1) * VM_GRAN);
+        else if (vm_freed_ms[unit])
+            fprintf(stderr, "[rt] guest memory there: freed %u ms ago\n", vm_now_ms() - vm_freed_ms[unit]);
+        else
+            fprintf(stderr, "[rt] guest memory there: never allocated\n");
+    }
     if (c)
         guest_backtrace(c);
     void *frames[32];
@@ -1146,29 +1162,44 @@ static void crash_handler(int sig, siginfo_t *info, void *context) {
 }
 
 // ---------------- image loading ----------------
-static void build_dispatch(void) {
-    uint32_t text_start = 0xFFFFFFFFu;
-    uint32_t text_end = 0;
-    for (int i = 0; i < ngsections; i++)
-        if (gsections[i].flags & 0x20000000) {
-            if (gsections[i].va < text_start)
-                text_start = gsections[i].va;
-            if (gsections[i].va + gsections[i].vsize > text_end)
-                text_end = gsections[i].va + gsections[i].vsize;
+// call_ind's direct-mapped table covers the exe and the DLLs translated with it. Pages between them stay untouched
+static void fast_tab_range(const GSection *sections, int count, uint32_t *start, uint32_t *end) {
+    for (int i = 0; i < count; i++)
+        if (sections[i].flags & 0x20000000) {   // IMAGE_SCN_MEM_EXECUTE
+            if (sections[i].va < *start)
+                *start = sections[i].va;
+            if (sections[i].va + sections[i].vsize > *end)
+                *end = sections[i].va + sections[i].vsize;
         }
-    rt_fast_lo = text_start;
-    rt_fast_n = (text_end - text_start + 15) / 16;
-    rt_fast_tab = calloc(rt_fast_n, sizeof(gfn));
+}
+static int fast_tab_fill(const GFunc *funcs, int count) {
     int unaligned = 0;
-    for (int i = 0; i < ngfuncs; i++) {
-        uint32_t offset = gfuncs[i].addr - text_start;
+    for (int i = 0; i < count; i++) {
+        uint32_t offset = funcs[i].addr - rt_fast_lo;
         if (!(offset & 15) && offset / 16 < rt_fast_n)
-            rt_fast_tab[offset / 16] = gfuncs[i].fn;
+            rt_fast_tab[offset / 16] = funcs[i].fn;
         else
             unaligned++;
     }
+    return unaligned;
+}
+static void build_dispatch(void) {
+    uint32_t text_start = 0xFFFFFFFFu;
+    uint32_t text_end = 0;
+    fast_tab_range(gsections, ngsections, &text_start, &text_end);
+    for (int m = 0; rt_modules[m]; m++)
+        fast_tab_range(rt_modules[m]->sections, rt_modules[m]->nsections, &text_start, &text_end);
+    rt_fast_lo = text_start;
+    rt_fast_n = (text_end - text_start + 15) / 16;
+    rt_fast_tab = calloc(rt_fast_n, sizeof(gfn));
+    int functions = ngfuncs, unaligned = fast_tab_fill(gfuncs, ngfuncs);
+    for (int m = 0; rt_modules[m]; m++) {
+        functions += rt_modules[m]->nfuncs;
+        unaligned += fast_tab_fill(rt_modules[m]->funcs, rt_modules[m]->nfuncs);
+    }
     if (rt_verbose)
-        rt_log("[rt] dispatch: %d functions, %d off the 16-byte grid", ngfuncs, unaligned);
+        rt_log("[rt] dispatch: %d functions in 0x%x-0x%x, %d off the 16-byte grid", functions, text_start, text_end,
+               unaligned);
 }
 
 void rt_bind_imports(void);   // imports.c: IAT slots -> host trampolines

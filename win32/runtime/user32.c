@@ -462,6 +462,19 @@ SHIM(user32_SetWindowPos, 7) {
     }
     return 1;
 }
+// MoveWindow(hwnd, x, y, width, height, repaint): windows have no frame here, so the size is the client's
+SHIM(user32_MoveWindow, 6) {
+    Wnd *window = wget(ARG(0));
+    if (!window)
+        return 0;
+    window->x = (int32_t)ARG(1);
+    window->y = (int32_t)ARG(2);
+    window->w = (int32_t)ARG(3);
+    window->h = (int32_t)ARG(4);
+    if (window->layer)
+        rt_cocoa_set_size(ARG(0), window->w, window->h);
+    return 1;
+}
 SHIM(user32_GetSystemMetrics, 1) {
     static int once;
     if (!once++)
@@ -1039,6 +1052,10 @@ SHIM(user32_MapVirtualKeyW, 2) {   // MAPVK_VK_TO_VSC 0, VSC_TO_VK 1, VK_TO_CHAR
         return ch >= 'a' && ch <= 'z' ? ch - 32 : ch;
     }
     return 0;
+}
+// MapVirtualKeyExA(code, type, keyboard layout): the one layout there is
+SHIM(user32_MapVirtualKeyExA, 3) {
+    return user32_MapVirtualKeyW_body(c);
 }
 SHIM(user32_ToUnicodeEx, 7) {   // (vk, scan, keystate[256], buf, cch, flags, layout)
     int shift = ARG(2) && ((rd8(ARG(2) + 0x10) & 0x80) || (rd8(ARG(2) + 0xA0) & 0x80) || (rd8(ARG(2) + 0xA1) & 0x80));

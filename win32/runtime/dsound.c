@@ -29,6 +29,7 @@
 #define WAVE_FORMAT_IEEE_FLOAT 3
 #define WAVE_FORMAT_EXTENSIBLE 0xFFFE
 #define OUT_RATE 48000
+static _Atomic uint32_t render_frames = 512;   // frames in the last output callback
 #define DOWNMIX 0.707f   // a centre, surround or back channel's share of left or right when folded down to stereo
 
 typedef struct Buffer {
@@ -220,6 +221,7 @@ static void render(void *context, float *const *channels, uint32_t n) {
     (void)context;
     float *o = channels[0];
     memset(o, 0, n * 2 * sizeof(float));
+    render_frames = n;
     pthread_mutex_lock(&dmu);
     for (int i = 0; i < nbufs; i++) {
         Buffer *b = bufs[i];
@@ -613,9 +615,14 @@ static uint32_t b_GetCaps(CPU *c, ComObj *s, const ComMethod *m) {   // DSBCAPS 
     return DS_OK;
 }
 
-// how far the write cursor is ahead of the play cursor, in frames: 10 ms while playing
+// the write cursor's lead over the play cursor, in frames: a callback and a quarter, so the output never reads what
+// the game is still writing
 static uint32_t write_lead(const Buffer *b) {
-    return b->playing ? (b->freq ? b->freq : b->rate) / 100 : 0;
+    if (!b->playing)
+        return 0;
+    uint32_t rate = b->freq ? b->freq : b->rate;
+    uint32_t lead = (uint32_t)((uint64_t)render_frames * rate * 5 / 4 / OUT_RATE) + 1;
+    return lead > rate / 100 ? lead : rate / 100;
 }
 
 static uint32_t b_GetCurrentPosition(CPU *c, ComObj *s, const ComMethod *m) {   // (play cursor, write cursor), in bytes

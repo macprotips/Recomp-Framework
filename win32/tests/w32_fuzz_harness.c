@@ -81,8 +81,17 @@ void cpu_int(CPU *c, uint32_t addr, int n) {
 void unimpl_import(CPU *c, const char *name) {
     exit(6);
 }
-double sse_round(CPU *c, double v) {
-    return __builtin_nearbyint(v);
+double sse_round(CPU *c, double v) {   // as rt32.c
+    switch ((c->mxcsr >> 13) & 3) {
+    case 0:
+        return __builtin_nearbyint(v);
+    case 1:
+        return __builtin_floor(v);
+    case 2:
+        return __builtin_ceil(v);
+    default:
+        return __builtin_trunc(v);
+    }
 }
 double fpu_round(CPU *c, double v) {
     return __builtin_nearbyint(v);

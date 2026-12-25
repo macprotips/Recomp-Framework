@@ -42,12 +42,17 @@ static int rt_background(void) {
 #define WM_LBUTTONUP 0x0202
 #define WM_RBUTTONDOWN 0x0204
 #define WM_RBUTTONUP 0x0205
+#define WM_MBUTTONDOWN 0x0207
+#define WM_XBUTTONDOWN 0x020B
 #define HTCLIENT 1
 #define WA_INACTIVE 0
 #define WA_ACTIVE 1
 // virtual keys
 #define VK_LBUTTON 0x01
 #define VK_RBUTTON 0x02
+#define VK_MBUTTON 0x04
+#define VK_XBUTTON1 0x05
+#define VK_XBUTTON2 0x06
 #define VK_SHIFT 0x10
 #define VK_CONTROL 0x11
 #define VK_MENU 0x12
@@ -414,16 +419,20 @@ static void follow_movement(Window *window, CGSize client, double dx_points, dou
     rt_mouse_x = (int)fmin(fmax(rt_mouse_x + dx_points * scale_x, 0), client.width - 1);
     rt_mouse_y = (int)fmin(fmax(rt_mouse_y + dy_points * scale_y, 0), client.height - 1);
 }
-static void mouse(Window *window, const HostMouseState *state, uint32_t message, double dx_points, double dy_points) {
+static void post_mouse(Window *window, uint32_t message, uint32_t wparam) {
+    // Windows sends WM_SETCURSOR (HTCLIENT, the mouse message) first: games hide the cursor there with SetCursor(NULL)
+    rt_post_message(window->hwnd, WM_SETCURSOR, window->hwnd, HTCLIENT | (message << 16));
+    rt_post_message(window->hwnd, message, wparam, (uint32_t)(rt_mouse_x & 0xFFFF) | ((uint32_t)rt_mouse_y << 16));
+}
+static void mouse(Window *window, const HostMouseState *state, uint32_t message, uint32_t wparam, double dx_points,
+                  double dy_points) {
     CGSize client = client_size(window);
     if (cursor_grabbed) {
         if (message == WM_MOUSEMOVE)
             follow_movement(window, client, dx_points, dy_points);
     } else
         client_position(window, state, client, &rt_mouse_x, &rt_mouse_y);
-    // Windows sends WM_SETCURSOR (HTCLIENT, the mouse message) first: games hide the cursor there with SetCursor(NULL)
-    rt_post_message(window->hwnd, WM_SETCURSOR, window->hwnd, HTCLIENT | (message << 16));
-    rt_post_message(window->hwnd, message, 0, (uint32_t)(rt_mouse_x & 0xFFFF) | ((uint32_t)rt_mouse_y << 16));
+    post_mouse(window, message, wparam);
 }
 // plain motion and left-button drags count as motion, with RT_F2_DRAG_MOTION every button's drags
 static void on_mouse_moved(void *context, double dx_points, double dy_points, const HostMouseState *state) {
@@ -440,7 +449,7 @@ static void on_mouse_moved(void *context, double dx_points, double dy_points, co
     __atomic_add_fetch(&rt_mouse_dx, dx, __ATOMIC_RELAXED);
     __atomic_add_fetch(&rt_mouse_dy, dy, __ATOMIC_RELAXED);
     rt_dinput_mouse_move(dx, dy);
-    mouse(window, state, WM_MOUSEMOVE, dx_points, dy_points);
+    mouse(window, state, WM_MOUSEMOVE, 0, dx_points, dy_points);
 }
 // RT_F_WHEEL_NOTCHES: the notches a scroll event makes. A wheel mouse: one notch per click (macOS accelerates its
 // deltas: scaled, a quick spin was hundreds of notches). A trackpad or Magic Mouse: a notch per 10 points of finger
@@ -477,18 +486,37 @@ static void on_scroll(void *context, double dy_points, int precise, const HostMo
     __atomic_add_fetch(&rt_mouse_dz, dz, __ATOMIC_RELAXED);
     rt_dinput_mouse_wheel(dz);
 }
+// left, right, middle and the two side buttons; each "up" message follows its "down"
+#define MOUSE_BUTTONS 5
+static const struct {
+    uint8_t vk;
+    uint32_t down_message, wparam;
+} mouse_buttons[MOUSE_BUTTONS] = { { VK_LBUTTON, WM_LBUTTONDOWN, 0 },
+                                   { VK_RBUTTON, WM_RBUTTONDOWN, 0 },
+                                   { VK_MBUTTON, WM_MBUTTONDOWN, 0 },
+                                   { VK_XBUTTON1, WM_XBUTTONDOWN, 1 << 16 },
+                                   { VK_XBUTTON2, WM_XBUTTONDOWN, 2 << 16 } };
 static void on_mouse_button(void *context, int button, int down, const HostMouseState *state) {
-    if (button == 0) {
-        if (down && feat(RT_F_MOUSE_GRAB) && !cursor_grabbed)
-            cursor_apply();
-        rt_keys[VK_LBUTTON] = (uint8_t)down;
-        rt_dinput_mouse_button(0, down);
-        mouse(context, state, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, 0, 0);
-    } else if (button == 1) {
-        rt_keys[VK_RBUTTON] = (uint8_t)down;
-        rt_dinput_mouse_button(1, down);
-        mouse(context, state, down ? WM_RBUTTONDOWN : WM_RBUTTONUP, 0, 0);
+    if (button < 0 || button >= MOUSE_BUTTONS)
+        return;
+    if (button == 0 && down && feat(RT_F_MOUSE_GRAB) && !cursor_grabbed)
+        cursor_apply();
+    rt_keys[mouse_buttons[button].vk] = (uint8_t)down;
+    rt_dinput_mouse_button(button, down);
+    mouse(context, state, mouse_buttons[button].down_message + !down, mouse_buttons[button].wparam, 0, 0);
+}
+// Releases everything held: the window gets no key or button events once it has lost focus
+static void release_input(Window *window) {
+    for (uint16_t keycode = 0; keycode < 128; keycode++)
+        if (rt_keys[vk_of(keycode)] || rt_dinput_key_down(dik_of(keycode)))
+            key(window, keycode, 0);
+    for (int button = 0; button < MOUSE_BUTTONS; button++) {
+        if (!rt_keys[mouse_buttons[button].vk])
+            continue;
+        rt_dinput_mouse_button(button, 0);
+        post_mouse(window, mouse_buttons[button].down_message + 1, mouse_buttons[button].wparam);
     }
+    memset(rt_keys, 0, sizeof rt_keys);
 }
 
 // ---- the cursor ----
@@ -504,6 +532,13 @@ static Window *visible_game_window(void) {
         if (host_window_on_screen(windows[i]->host))
             return windows[i];
     return NULL;
+}
+// some game window can be seen (not on another Space, minimized or covered); main thread
+int rt_game_window_on_screen(void) {
+    for (int i = 0; i < window_count; i++)
+        if (host_window_on_screen(windows[i]->host))
+            return 1;
+    return 0;
 }
 // the game's window that is the key window; NULL when another is (or none)
 static Window *key_game_window(void) {
@@ -585,11 +620,11 @@ static void focus_lost(Window *window) {
     cursor_grab(0);
     if (feat(RT_F_MOUSE_GRAB))
         rt_user32_capture_lost();
-    // keys are released, but the game is not told it was deactivated unless RT_SEND_DEACTIVATE is set
+    release_input(window);
+    // the game is not told it was deactivated unless RT_SEND_DEACTIVATE is set
     // (RT_F_NO_DEACTIVATE): a fullscreen Direct3D 9 game (Unreal Engine 3) answers WM_ACTIVATE(inactive) by minimizing
     // and suspending its render thread until the device comes back, which never happens here (the Mac window keeps
     // rendering in the background)
-    memset(rt_keys, 0, sizeof rt_keys);
     static int send = -1;
     if (send < 0)
         send = getenv("RT_SEND_DEACTIVATE") != NULL || !feat(RT_F_NO_DEACTIVATE);

@@ -1052,6 +1052,9 @@ SSE2D(pow, pow(x, y))
 SSE2D(atan2, atan2(x, y))
 SSE2D(log, log(x))
 SSE2D(log10, log10(x))
+SSE2D(tan, tan(x))
+SSE2D(exp, exp(x))
+SSE2D(acos, acos(x))
 SSE2F(sinf, sinf(x))
 SSE2F(cosf, cosf(x))
 SSE2F(tanf, tanf(x))
@@ -1084,6 +1087,10 @@ CI1(atan, atan(x))
 CI1(sqrt, sqrt(x))
 CI1(exp, exp(x))
 CI1(log, log(x))
+CI1(log10, log10(x))
+CI1(sinh, sinh(x))
+CI1(cosh, cosh(x))
+CI1(tanh, tanh(x))
 CI2(pow, pow(x, y))
 CI2(fmod, fmod(x, y))
 // clang-format on
@@ -1284,11 +1291,106 @@ CSHIM(crt_sprintf_s) {
     free(text);
     return result;
 }
+CSHIM(crt__snprintf) {   // (buf, count, fmt, ...): the varargs follow fmt on the stack
+    char *text = gfmt(STR(2), VA_AT(3), 0);
+    uint32_t result = put_legacy(ARG(0), ARG(1), text);
+    free(text);
+    return result;
+}
 CSHIM(crt__vsnprintf) {
     char *text = gfmt(STR(2), ARG(3), 0);
     uint32_t result = put_legacy(ARG(0), ARG(1), text);
     free(text);
     return result;
+}
+CSHIM(crt_vsprintf) {   // (buf, fmt, va_list)
+    char *text = gfmt(STR(1), ARG(2), 0);
+    size_t length = strlen(text);
+    memcpy(G2H(ARG(0)), text, length + 1);
+    free(text);
+    return (uint32_t)length;
+}
+CSHIM(crt__snprintf_s) {   // (buf, size, count or _TRUNCATE, fmt, ...)
+    char *text = gfmt(STR(3), VA_AT(4), 0);
+    uint32_t result = put_secure(ARG(0), ARG(1), ARG(2), text);
+    free(text);
+    return result;
+}
+CSHIM(crt_strpbrk) {
+    return hg(strpbrk(STR(0), STR(1)));
+}
+CSHIM(crt_strcpy) {
+    memmove(G2H(ARG(0)), STR(1), strlen(STR(1)) + 1);
+    return ARG(0);
+}
+CSHIM(crt_strcoll) {   // the "C" locale: byte order
+    return (uint32_t)strcmp(STR(0), STR(1));
+}
+CSHIM(crt__memicmp) {
+    const uint8_t *a = (const uint8_t *)PTR(0), *b = (const uint8_t *)PTR(1);
+    for (uint32_t i = 0; i < ARG(2); i++)
+        if (tolower(a[i]) != tolower(b[i]))
+            return (uint32_t)(tolower(a[i]) - tolower(b[i]));
+    return 0;
+}
+CSHIM(crt_iscntrl) {
+    return ARG(0) < 256 && iscntrl((int)ARG(0));
+}
+CSHIM(crt_ispunct) {
+    return ARG(0) < 256 && ispunct((int)ARG(0));
+}
+CSHIM(crt_wcsncpy) {   // copies up to n units and pads the rest with zeros, like the CRT
+    uint16_t *to = (uint16_t *)PTR(0);
+    const uint16_t *from = WSTR(1);
+    uint32_t i = 0;
+    for (; i < ARG(2) && from[i]; i++)
+        to[i] = from[i];
+    for (; i < ARG(2); i++)
+        to[i] = 0;
+    return ARG(0);
+}
+CSHIM(crt_wcscspn) {
+    const uint16_t *text = WSTR(0), *set = WSTR(1);
+    uint32_t i = 0;
+    for (; text[i]; i++)
+        for (const uint16_t *k = set; *k; k++)
+            if (*k == text[i])
+                return i;
+    return i;
+}
+RAWSHIM(crt_fabs) {   // cdecl double on the stack, result in st0
+    FPUSH(c, fabs(ARGD(0)));
+}
+CSHIM(crt_strftime) {   // (buf, max, fmt, const struct tm *): the guest tm is the host's first nine ints
+    struct tm t = {0};
+    const uint32_t tm = ARG(3);
+    t.tm_sec = (int)rd32(tm), t.tm_min = (int)rd32(tm + 4), t.tm_hour = (int)rd32(tm + 8);
+    t.tm_mday = (int)rd32(tm + 12), t.tm_mon = (int)rd32(tm + 16), t.tm_year = (int)rd32(tm + 20);
+    t.tm_wday = (int)rd32(tm + 24), t.tm_yday = (int)rd32(tm + 28), t.tm_isdst = (int)rd32(tm + 32);
+    if (!ARG(1))
+        return 0;
+    return (uint32_t)strftime((char *)G2H(ARG(0)), ARG(1), STR(2), &t);
+}
+CSHIM(crt_wcstombs) {   // (dst, const wchar_t *src, max): as UTF-8 (the C locale's ASCII is a subset)
+    size_t length = w_len(WSTR(1));
+    char *text = malloc(length * 4 + 1);
+    w_to_utf8(WSTR(1), text, length * 4 + 1);
+    size_t bytes = strlen(text);
+    if (ARG(0)) {
+        if (bytes > ARG(2))
+            bytes = ARG(2);
+        memcpy(G2H(ARG(0)), text, bytes);
+        if (bytes < ARG(2))
+            wr8(ARG(0) + (uint32_t)bytes, 0);
+    }
+    free(text);
+    return (uint32_t)bytes;
+}
+CSHIM(crt__vscprintf) {   // (fmt, va): the length the text would have, so the caller can size its buffer
+    char *text = gfmt(STR(0), ARG(1), 0);
+    uint32_t length = (uint32_t)strlen(text);
+    free(text);
+    return length;
 }
 CSHIM(crt__vsnprintf_s) {
     char *text = gfmt(STR(3), ARG(4), 0);
@@ -1380,15 +1482,21 @@ CSHIM(crt_sscanf) {
 CSHIM(crt_sscanf_s) {
     return (uint32_t)gscan(STR(0), STR(1), VA_AT(2), 0, 1);
 }
-CSHIM(crt_swscanf_s) {
+static int wide_scan(CPU *c, int secure) {   // (input, format, ...) as UTF-16
     size_t input_length = w_len(WSTR(0)), format_length = w_len(WSTR(1));
     char *input = malloc(input_length * 4 + 1), *format = malloc(format_length * 4 + 1);
     w_to_utf8(WSTR(0), input, input_length * 4 + 1);
     w_to_utf8(WSTR(1), format, format_length * 4 + 1);
-    int result = gscan(input, format, VA_AT(2), 1, 1);
+    int result = gscan(input, format, VA_AT(2), 1, secure);
     free(input);
     free(format);
-    return (uint32_t)result;
+    return result;
+}
+CSHIM(crt_swscanf) {
+    return (uint32_t)wide_scan(c, 0);
+}
+CSHIM(crt_swscanf_s) {
+    return (uint32_t)wide_scan(c, 1);
 }
 // stdio on FILE handles
 CSHIM(crt_fputs) {
@@ -2247,6 +2355,24 @@ CSHIM(crt___clean_type_info_names_internal) {
 CSHIM(crt_strcmp) {
     return (uint32_t)strcmp(STR(0), STR(1));
 }
+// _mbs*: the runtime's code page is single-byte (no lead bytes), where they are the byte functions
+CSHIM(crt__mbscmp) {
+    return (uint32_t)strcmp(STR(0), STR(1));
+}
+CSHIM(crt__mbsicmp) {
+    return (uint32_t)strcasecmp(STR(0), STR(1));
+}
+CSHIM(crt__mbsnbcmp) {   // (s1, s2, byte count)
+    return (uint32_t)strncmp(STR(0), STR(1), ARG(2));
+}
+CSHIM(crt__mbsnbcpy) {   // (dst, src, byte count): strncpy, padding with zeros
+    strncpy((char *)G2H(ARG(0)), STR(1), ARG(2));
+    return ARG(0);
+}
+CSHIM(crt__mbsstr) {
+    const char *found = strstr(STR(0), STR(1));
+    return found ? ARG(0) + (uint32_t)(found - STR(0)) : 0;
+}
 CSHIM(crt_signal) {
     return 0;   // SIG_DFL
 }
@@ -2335,6 +2461,9 @@ void rt_bind_crt_data_tab(const GImport *imports, int count) {
             if (!iob)
                 iob = gcalloc(3, 32);
             var = iob;   // MSVCR90: FILE _iob[3]
+        } else if (!strcmp(name, "_HUGE")) {   // double _HUGE = +inf (HUGE_VAL)
+            var = gcalloc(1, 8);
+            wr64(var, 0x7FF0000000000000ull);
         }
         if (var)
             wr32(imports[i].slot, var);
@@ -2932,6 +3061,14 @@ RAWSHIM(crt__ftol) {
                           : (int64_t)value;
     c->eax = (uint32_t)integer;
     c->edx = (uint32_t)((uint64_t)integer >> 32);
+}
+// ldiv(numer, denom): ldiv_t { quot, rem } is 8 bytes, which MSVC x86 returns in edx:eax (cdecl)
+RAWSHIM(crt_ldiv) {
+    int32_t numerator = (int32_t)ARG(0), denominator = (int32_t)ARG(1);
+    // x86 idiv faults on these; MSVC's ldiv does too. Returning 0/numerator keeps a bad call from killing the host.
+    int ok = denominator != 0 && !(numerator == INT32_MIN && denominator == -1);
+    c->eax = ok ? (uint32_t)(numerator / denominator) : 0;
+    c->edx = ok ? (uint32_t)(numerator % denominator) : (uint32_t)numerator;
 }
 // wide-character strings
 static uint32_t wide_length(uint32_t string) {

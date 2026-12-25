@@ -49,6 +49,11 @@ VECTOR_LANES = {
     "pminub": ("vb", "VSEL(a < b, a, b)"),
     "minps": ("vf", "VSEL(a < b, a, b)"), "maxps": ("vf", "VSEL(a > b, a, b)"),
     "minpd": ("vd", "VSEL(a < b, a, b)"), "maxpd": ("vd", "VSEL(a > b, a, b)"),
+    # saturating: one NEON instruction each (uqadd, sqsub, ...) instead of a lane loop
+    "paddusb": ("vb", "__builtin_elementwise_add_sat(a, b)"), "paddusw": ("vw", "__builtin_elementwise_add_sat(a, b)"),
+    "psubusb": ("vb", "__builtin_elementwise_sub_sat(a, b)"), "psubusw": ("vw", "__builtin_elementwise_sub_sat(a, b)"),
+    "paddsb": ("vc", "__builtin_elementwise_add_sat(a, b)"), "paddsw": ("vh", "__builtin_elementwise_add_sat(a, b)"),
+    "psubsb": ("vc", "__builtin_elementwise_sub_sat(a, b)"), "psubsw": ("vh", "__builtin_elementwise_sub_sat(a, b)"),
 }
 
 PACKED_COMPARE = re.compile(r"cmp(eq|lt|le|unord|neq|nlt|nle|ord)(ps|pd)$")
@@ -73,8 +78,7 @@ FIXED = {
     "psadbw": "{ XMM s_ = %(src)s, d_ = %(dst)s, r_ = {0}; for (int h = 0; h < 2; h++) { uint32_t t = 0;"
               " for (int k = 0; k < 8; k++) { int v = d_.b[h*8+k] - s_.b[h*8+k]; t += v < 0 ? -v : v; }"
               " r_.q[h] = t; } %(dst)s = r_; }",
-    "pshufb": "{ XMM s_ = %(src)s, d_ = %(dst)s, r_; for (int k = 0; k < 16; k++)"
-              " r_.b[k] = (s_.b[k] & 0x80) ? 0 : d_.b[s_.b[k] & 15]; %(dst)s = r_; }",
+    "pshufb": "%(dst)s = xmm_pshufb(%(dst)s, %(src)s);",
     "movlhps": "{ XMM s_ = %(src)s, d_ = %(dst)s; d_.vq = __builtin_shufflevector(d_.vq, s_.vq, 0, 2); %(dst)s = d_; }",
     "movhlps": "{ XMM s_ = %(src)s, d_ = %(dst)s; d_.vq = __builtin_shufflevector(d_.vq, s_.vq, 3, 1); %(dst)s = d_; }",
     "movshdup": "{ XMM s_ = %(src)s; s_.vu = __builtin_shufflevector(s_.vu, s_.vu, 1, 1, 3, 3); %(dst)s = s_; }",
@@ -203,15 +207,14 @@ class SsePackedOps:
             return True
         if mnemonic in ("pslldq", "psrldq") and immediate is not None:
             # whole register, by bytes
-            names = dict(names, bytes=min(immediate, 16))
+            # one constant byte shuffle with zeros (index 16 = the zero vector's first byte)
+            n = min(immediate, 16)
             if mnemonic == "pslldq":
-                self.emit("{ XMM d_ = %(dst)s, r_ = {0};"
-                          " for (int k = %(bytes)d; k < 16; k++) r_.b[k] = d_.b[k - %(bytes)d]; %(dst)s = r_; }"
-                          % names)
+                indices = [k - n if k >= n else 16 for k in range(16)]
             else:
-                self.emit("{ XMM d_ = %(dst)s, r_ = {0};"
-                          " for (int k = 0; k + %(bytes)d < 16; k++) r_.b[k] = d_.b[k + %(bytes)d]; %(dst)s = r_; }"
-                          % names)
+                indices = [k + n if k + n < 16 else 16 for k in range(16)]
+            self.emit("%s.vb = __builtin_shufflevector(%s.vb, (v16b){0}, %s);"
+                      % (destination, destination, shuffle_indices(indices)))
             return True
         return False
 

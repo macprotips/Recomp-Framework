@@ -10,6 +10,7 @@ XMM registers and memory:
     register values address it exactly as they do in the guest, and
   - translated by recomp_w32.py and compiled for arm64 against cpu32.h, the buffer at GUEST_BASE + the same address.
 The low 32 bits of eax..edi, xmm0-7, the flags (CF PF ZF SF OF) and the changed memory are compared.
+The float to integer conversions, MMX's included, also run in each MXCSR rounding mode (--only rounding).
 
 usage: w32_fuzz.py GAME_EXE [--trials N] [--only mnemonic,...] [--max-forms N] [--ir]
   --ir  translate through the shared IR (recomp_w32.py --ir)
@@ -178,6 +179,7 @@ class FakeTR:
         self.unsupported = collections.Counter()
         self.imports_used = set()
         self.noreturn = set()
+        self.eh_stubs = set()
 
 
 def option(name, default):
@@ -225,6 +227,25 @@ def make_tests(forms, only, max_forms):
             tests.append((key, encoding, spare, address_registers, insn.mnemonic + " " + insn.op_str))
         if len(tests) >= max_forms:
             break
+    return tests
+
+
+CONVERSIONS = {   # the MMX results are moved to xmm0, where the harnesses see them
+    "cvtps2pi": "0f2dc1 f30fd6c0 0f77", "cvttps2pi": "0f2cc1 f30fd6c0 0f77",
+    "cvtps2dq": "660f5bc1", "cvttps2dq": "f30f5bc1", "cvtss2si": "f30f2dc1", "cvttss2si": "f30f2cc1",
+}
+
+
+def rounding_tests():
+    """Each conversion of xmm1 between two ldmxcsr: one of the rounding modes, then the default."""
+    def set_mxcsr(value):
+        return b"\x68" + struct.pack("<I", value) + bytes.fromhex("0fae1424") + POP["ebx"]   # push, ldmxcsr [esp], pop
+
+    tests = []
+    for name, conversion in CONVERSIONS.items():
+        for mode, mode_name in enumerate(("nearest", "down", "up", "zero")):
+            code = set_mxcsr(0x1F80 | mode << 13) + bytes.fromhex(conversion) + set_mxcsr(0x1F80)
+            tests.append((("rounding", name, mode_name), code, "ebx", set(), "%s, rounding %s" % (name, mode_name)))
     return tests
 
 
@@ -381,6 +402,8 @@ def main():
     md32.detail = True
     forms = collect(translator.pe, md32, sorted(translator.funcs))
     tests = make_tests(forms, only, max_forms)
+    if not only or "rounding" in only:
+        tests += rounding_tests()
     print("%d instruction forms, %d tests x %d trials" % (len(forms), len(tests), trials))
 
     code = snippet_code(tests)

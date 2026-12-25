@@ -170,8 +170,7 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
                                                // implements (d3d11, dxgi, opengl32, physxloader included)
 #define RT_F_STRICT_RESERVE       (1u << 26)   // VirtualAlloc(MEM_RESERVE) over a taken range fails (487) as on Windows
 #define RT_F_INI_UNQUOTE          (1u << 27)   // GetPrivateProfileString strips matching quotes from values
-#define RT_F_THREAD_QOS           (1u << 28)   // the game's main thread at QoS USER_INTERACTIVE, SetThreadPriority as a
-                                               // QoS class, the processor count the host's (chips with few top cores)
+#define RT_F_THREAD_QOS           (1u << 28)   // game threads run at QoS USER_INTERACTIVE
 #define RT_F_CENTER_WINDOW        (1u << 29)   // cocoa: the windowed game window is centered on its screen (exactly, and
                                                // again when the game resizes it, until the player moves it); dragging
                                                // the title bar doesn't grab the mouse
@@ -202,6 +201,13 @@ void rt_dinput_queue_key_event(uint8_t dik, int down);
 #define RT_F2_CURSOR_ON_ACTIVATE  (1u << 12)   // cocoa: the game's cursor state is applied again when the app comes
                                                // to the front
 #define RT_F2_STEAM_INTERFACES    (1u << 13)   // steam32: ISteamClient's GetISteam* calls return the interfaces
+#define RT_F2_XAUDIO27            (1u << 14)   // ole32: XAudio2 2.7 through CoCreateInstance
+#define RT_F2_DXDIAG              (1u << 15)   // ole32: DxDiag's diagnostic tree (dxdiag32.c)
+#define RT_F2_GL_STRINGS          (1u << 16)   // opengl32: glGetString answers as a GL 2.1 driver
+#define RT_F2_MMDEVICE            (1u << 17)   // ole32: MMDeviceEnumerator with one audio endpoint (mmdevice32.c)
+#define RT_F2_XAPO                (1u << 18)   // xaudio2: run the game's own effect chains
+#define RT_F2_FRAME_PACING        (1u << 19)   // mtl_render: steady 60 frames a second without vsync (RT_FPS=<n>)
+#define RT_F2_METAL_THREAD        (1u << 20)   // mtl_render: encode on a separate thread (RT_METAL_THREAD=0/1)
 extern RtGame32 rt_game;
 
 // paths: Windows path in the game -> host path (backslashes, drive letters, the save folder)

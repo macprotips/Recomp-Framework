@@ -7,6 +7,8 @@
 #   GAME_SRC  = src/game.c                # main(): settings, rt_init, rt_run; plus game-specific natives
 #   NATIVE    = native.txt                # optional: guest functions replaced by native ones (addr name)
 #   PATCHES   = patches.txt               # optional: guest instructions replaced by C (addr code)
+#   MOD_PATCHES = mod_patches.txt         # optional: the same for MODULES (their rebased addresses)
+#   MOD_DISCOVER2 = a.dll b.dll           # optional: MODULES translated with --discover2 (see DISCOVER2 below)
 #   include $(FW)/win32/win32.mk
 #
 # Targets: gen (translate), boot (link), runtime (compile check without the game), clean.
@@ -68,7 +70,7 @@ gen:
 ifneq ($(MODULES),)
 	@mkdir -p $(MOD_GEN)
 	@set -e; for m in $(MODULES); do n=$${m%@*}; b=$${m#*@}; c=$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g'); \
-	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $(VIA_IAT); done
+	    $(TRANSLATE) "$(MODULE_DIR)/$$n" $(MOD_GEN)/$$c --module "$$n" --base $$b $(MOD_TRANSLATE_OPTS) $$(echo " $(MOD_DISCOVER2) " | grep -q " $$n " && echo --discover2) $(if $(MOD_PATCHES),--patches $(MOD_PATCHES)) $(VIA_IAT); done
 	@{ echo '#include "tables32.h"'; for n in $(MOD_NAMES); do echo "extern const RtModule rt_mod_$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g');"; done; \
 	   printf 'const RtModule *const rt_modules[] = {'; for n in $(MOD_NAMES); do printf '&rt_mod_%s, ' "$$(echo "$$n" | tr A-Z a-z | sed -e 's/\.dll$$//' -e 's/[^a-z0-9_]/_/g')"; done; echo '0};'; } > $(MOD_GEN)/modules.c.new
 	@cmp -s $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c && rm -f $(MOD_GEN)/modules.c.new || mv $(MOD_GEN)/modules.c.new $(MOD_GEN)/modules.c
@@ -98,7 +100,7 @@ $(BUILD)/libmodules.a: $(MOD_OBJ)
 GDI ?= 0
 # WMV = 0: no Windows Media Format SDK (wmvcore.c) and so no FFmpeg, for a game that plays no WMV/ASF video
 WMV ?= 1
-W32_RT_C ?= rt32.c gheap.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c d3dx9.c mmio.c $(if $(filter 1,$(WMV)),wmvcore.c) xaudio2_9.c dsound.c winsock.c stubs32.c resources32.c desktop32.c $(if $(filter 1,$(GDI)),gdi32.c)
+W32_RT_C ?= rt32.c gheap.c native32.c imports.c kernel32.c crt.c user32.c misc.c com32.c dinput8.c steam32.c d3dx9.c mmio.c $(if $(filter 1,$(WMV)),wmvcore.c) xaudio2_9.c dsound.c winsock.c stubs32.c fiber32.c dxdiag32.c mmdevice32.c resources32.c desktop32.c $(if $(filter 1,$(GDI)),gdi32.c)
 W32_RT_M ?= cocoa32.m mtl_render.m wininet.m dshow.m
 # the Direct3D 9 backend: dxvk (default) runs the game's D3D9 calls on DXVK + KosmicKrisp through the d3d9 bridge, for
 # prototyping (RT_D3D9=metal switches to d3d9_metal.cpp at run time); metal builds only Direct3D 9 on Metal (no DXVK or
@@ -187,7 +189,7 @@ $(BUILD)/dev-Info.plist: $(MAKEFILE_LIST)
 	@mkdir -p $(BUILD)
 	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleName</key><string>%s</string>$(if $(filter 1,$(METAL_HUD)),<key>MetalHudEnabled</key><true/>)</dict></plist>\n' "$(BUNDLE_ID)" "$(APP_NAME)" > $@
 $(BUILD)/$(APP_NAME): $(BUILD)/libgame.a $(MOD_LIB) $(RT_OBJ) $(GAME_OBJ) $(SM3MSL_RT) $(DEV_PLIST)
-	$(CC) $(ARCH) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) $(HOST_LIBS) -lc++ $(if $(DEV_PLIST),-Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(DEV_PLIST)) -o $@
+	$(CC) $(ARCH) -mmacosx-version-min=$(MACOS_MIN) $(RT_OBJ) $(GAME_OBJ) $(BUILD)/libgame.a $(if $(MOD_LIB),-Wl$(comma)-force_load$(comma)$(MOD_LIB)) $(SM3MSL_RT) $(if $(filter 1,$(WMV)),$(FFMPEG_LIBS)) $(FRAMEWORKS) $(HOST_LIBS) -lc++ $(if $(DEV_PLIST),-Wl$(comma)-sectcreate$(comma)__TEXT$(comma)__info_plist$(comma)$(DEV_PLIST)) -o $@
 boot: $(BUILD)/$(APP_NAME) $(D3D9_LIB)
 runtime: $(RT_OBJ) $(GAME_OBJ)
 
@@ -203,6 +205,7 @@ APP_IMAGE      ?= $(GAME_EXE)
 APP_IMAGE_NAME ?= orig.exe
 APP_ICON       ?=
 APP_FLAGS      ?=
+#   The app asks for macOS MACOS_MIN, or with DXVK for the macOS 26 KosmicKrisp needs
 #   APP_RESOURCES            more files for Contents/Resources (FILE[=NAME] ...), e.g. a native renderer's metallib
 APP_RESOURCES  ?=
 app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
@@ -210,7 +213,7 @@ app: $(BUILD)/$(APP_NAME) $(D3D9_LIB) $(firstword $(subst =, ,$(APP_RESOURCES)))
 	$(PYTHON) $(FW)/tools/make_app.py $(BUILD)/$(APP_NAME) $(GAME_EXE) "$(BUILD)/$(APP_FILE).app" --name "$(APP_NAME)" \
 	    --display-name "$(APP_DISPLAY)" --bundle-id $(BUNDLE_ID) --category $(APP_CATEGORY) \
 	    --resource "$(APP_IMAGE)=$(APP_IMAGE_NAME)" $(foreach r,$(APP_RESOURCES),--resource "$(r)") \
-	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan) $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
+	    $(if $(D3D9_LIB),--lib $(D3D9_LIB),--no-vulkan --min-macos $(MACOS_MIN)) $(if $(APP_ICON),--icon "$(APP_ICON)") $(APP_FLAGS)
 
 clean:
 	rm -rf $(BUILD)
